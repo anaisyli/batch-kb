@@ -852,8 +852,12 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
         update_task(work, tasks, pid, 状态="待审阶段1", 阶段=STAGE_CN.get(st["stage"], st["stage"]))
         return
     if not row.get("负责人"):
-        update_task(work, tasks, pid, 状态="需人处理", 问题类别="授权", 需人处理="任务清单缺少负责人，无法进入阶段 1")
-        return
+        if submitter and submitter != "optimizer":
+            update_task(work, tasks, pid, 负责人=submitter)
+            row["负责人"] = submitter
+        else:
+            update_task(work, tasks, pid, 状态="需人处理", 问题类别="授权", 需人处理="任务清单缺少负责人，无法进入阶段 1")
+            return
 
     res = run_agent(cfg, pid, row, "plan", plan_prompt(cfg, row, p))
     if DRY_RUN:
@@ -872,10 +876,6 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
 
 def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]], *, do_plan: bool = True) -> int:
     pids = selected_pids(tasks, args.only)
-    if do_plan and not DRY_RUN and not stop_requested(cfg):
-        est_json = Path(cfg["work_root"]) / "reports" / "01_建库预估总表.json"
-        if not est_json.is_file():
-            cmd_estimate(args, cfg, tasks)
     submitter = getattr(args, "submitted_by", "") or "optimizer"
     workers = args.workers or int(cfg.get("workers", 1))
     run_pool(pids, lambda pid: _prep_one(cfg, tasks, pid, submitter, do_plan), workers)
@@ -1005,6 +1005,26 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
                     需人处理=f"跑满 {max_rounds} 轮仍未完成，重跑 build 可续上")
 
     run_pool(runnable, worker, args.workers or int(cfg.get("workers", 1)))
+    if getattr(args, "auto_release", False) and not DRY_RUN:
+        profile_path = Path(args.storage_profile).resolve() if getattr(args, "storage_profile", "") else Path(cfg["storage_profile"])
+        profile: StorageProfile = load_storage_profile(profile_path)
+        force_merge = bool(getattr(args, "force_merge", False))
+        for pid in runnable:
+            if tasks[pid]["状态"] != "已建库(本地)":
+                continue
+            if not profile.shared_vault_root or not profile.shared_package_root:
+                update_task(
+                    work, tasks, pid, 状态="需人处理", 问题类别="发布配置缺失",
+                    需人处理=f"请先在 {profile_path} 填写 shared_vault_root 和 shared_package_root，再运行 release。",
+                )
+                continue
+            try:
+                _release_one(cfg, tasks, pid, profile, force_merge=force_merge)
+                _cleanup_project(cfg, pid)
+                log(f"{pid} 已自动清理本机临时目录。")
+            except (SystemExit, OSError, RuntimeError) as exc:
+                update_task(work, tasks, pid, 状态="需人处理", 问题类别="发布拦截", 需人处理=str(exc))
+                log(f"{pid} 自动发布被拦截（已保留本机库与临时文件）：{exc}")
     if not DRY_RUN:
         cmd_report(args, cfg, tasks)
     return 0
@@ -1042,14 +1062,32 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
     rows: list[dict[str, Any]] = []
     sel_rows: list[dict[str, str]] = []
 
+    releases_by_pid: dict[str, dict[str, Any]] = {}
+    rel_log = reports / RELEASE_LOG
+    if rel_log.is_file():
+        for ln in rel_log.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+                if rec.get("project_id"):
+                    releases_by_pid[rec["project_id"]] = rec
+            except json.JSONDecodeError:
+                pass
+
     for pid in selected_pids(tasks, args.only):
         row, p = tasks[pid], proj_paths(cfg, pid)
         vault = staged_vault_of(cfg, pid)
         st = kb_stage(cfg, pid)
         mins, toks = _read_metrics(p["metrics"])
+        released = row["状态"] == "已发布共享"
+        rel_rec = releases_by_pid.get(pid, {})
+
         verify_file = p["run"] / BUILD_DIR / "校验结果.json"
         verified = False
-        if verify_file.is_file():
+        if released:
+            verified = True
+        elif verify_file.is_file():
             try:
                 verified = bool(json.loads(verify_file.read_text(encoding="utf-8")).get("verified"))
             except (OSError, json.JSONDecodeError):
@@ -1057,27 +1095,42 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
         elif vault and (vault / RECEIPT_REL).is_file():
             verified = True
 
-        broken, wiki_broken = _check_vault_links(cfg, vault) if vault else (-1, -1)
+        if released:
+            broken = int(rel_rec.get("broken_links", 0))
+            wiki_broken = int(rel_rec.get("wiki_broken", 0))
+        else:
+            broken, wiki_broken = _check_vault_links(cfg, vault) if vault else (-1, -1)
+
         v_cfg_path = (vault / "05_数据与审核/70_构建状态/kb-config.json") if vault else (p["run"] / BUILD_DIR / "kb-config.json")
         v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
-        build_mode = "极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版")
+        build_mode = (
+            rel_rec.get("build_mode")
+            or ("极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版"))
+        )
 
         gov_sum_path = p["run"] / BUILD_DIR / "governance-summary.json"
         gov = json.loads(gov_sum_path.read_text(encoding="utf-8")) if gov_sum_path.is_file() else {}
-        released = row["状态"] == "已发布共享"
 
-        if st.get("stage") == "done" and verified and broken == 0 and wiki_broken == 0:
-            readiness = "🟢 完整版达标" if build_mode == "完整版" else f"🟡 {build_mode}达标(可先发布)"
+        if released:
+            readiness = "✅ 已发布共享"
+            stage_text = "已发布共享"
+        elif row["状态"] in ("需人处理", "失败"):
+            readiness = "🔴 失败/需处理"
+            stage_text = STAGE_CN.get(st.get("stage", ""), st.get("stage", ""))
+        elif st.get("stage") == "done" and verified and broken == 0 and wiki_broken == 0:
+            readiness = "🟢 完整版达标(在本地)" if build_mode == "完整版" else f"🟡 {build_mode}达标(在本地)"
+            stage_text = STAGE_CN.get(st.get("stage", ""), st.get("stage", ""))
         else:
-            readiness = "🔴 未达标"
+            readiness = "🔴 失败/需处理"
+            stage_text = STAGE_CN.get(st.get("stage", ""), st.get("stage", ""))
 
         rows.append({
             "项目ID": pid,
             "公司名": row["公司名"],
             "状态": row["状态"],
-            "阶段": STAGE_CN.get(st.get("stage", ""), st.get("stage", "")),
+            "阶段": stage_text,
             "模式": build_mode,
-            "发布就绪度": readiness,
+            "结果判断": readiness,
             "校验通过": "是" if verified else "否",
             "断链(原件/Wiki)": f"{broken}/{wiki_broken}" if broken >= 0 else "-",
             "待办(CUS/MAT/ANM)": f"{gov.get('CUS', 0)}/{gov.get('MAT', 0)}/{gov.get('ANM', 0)}",
@@ -1089,7 +1142,7 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
         sel_rows.append({
             "项目ID": pid,
             "公司名": row["公司名"],
-            "发布就绪度": readiness,
+            "结果判断": readiness,
             "当前状态": "已发布共享" if released else row["状态"],
             "发布": "是" if released else "",
         })
@@ -1104,12 +1157,15 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
             w.writeheader()
             w.writerows(sel_rows)
 
+    published_cnt = sum(1 for r in rows if r["结果判断"].startswith("✅"))
+    local_ready_cnt = sum(1 for r in rows if r["结果判断"].startswith(("🟢", "🟡")))
+    failed_cnt = sum(1 for r in rows if r["结果判断"].startswith("🔴"))
     lines = [
-        f"# 批量建库报告（{now()}）", "",
-        f"- 项目总数：**{len(rows)}**；达标可发布：**{sum(1 for r in rows if not r['发布就绪度'].startswith('🔴'))}**；"
-        f"未达标/需处理：**{sum(1 for r in rows if r['发布就绪度'].startswith('🔴'))}**",
+        f"# 批量建库与发布报告（{now()}）", "",
+        f"- 项目总数：**{len(rows)}**；✅ 成功并已发布共享：**{published_cnt}**；"
+        f"🟡 已建库在本地（未发布）：**{local_ready_cnt}**；🔴 失败/需处理：**{failed_cnt}**",
         f"- 累计记录耗时：**{round(sum(r['累计分钟'] for r in rows), 1)}** 分钟。", "",
-        "如需发布到共享目录：在 `publish-selection.csv` 的「发布」列填 `是`，或直接运行 `release --projects P-001,P-002`。", "",
+        "如需补发未上共享盘的本地达标库：在 `publish-selection.csv` 的「发布」列填 `是`，或运行 `release --projects P-001,P-002`。", "",
     ]
     if rows:
         lines += ["| " + " | ".join(rows[0]) + " |", "|" + " --- |" * len(rows[0])]
@@ -1148,6 +1204,159 @@ def _acquire_vault_lock(cfg: dict[str, Any], vault: Path, what: str) -> bool:
     return bool(vault_lock(vault, what))
 
 
+def _release_one(
+    cfg: dict[str, Any],
+    tasks: dict[str, dict[str, str]],
+    pid: str,
+    profile: StorageProfile,
+    *,
+    force_merge: bool = False,
+) -> dict[str, Any] | None:
+    """Validate and safely release one built KB + preparation package to shared storage."""
+    if pid not in tasks:
+        raise SystemExit(f"任务清单里找不到项目 {pid}")
+    work = Path(cfg["work_root"])
+    shared_vault_root = Path(profile.shared_vault_root)
+    shared_pkg_root = Path(profile.shared_package_root)
+    row, p = tasks[pid], proj_paths(cfg, pid)
+    vault = staged_vault_of(cfg, pid)
+    if not vault:
+        raise SystemExit(f"{pid} 尚未生成本地知识库，无法发布。")
+    st = kb_stage(cfg, pid)
+    if st.get("stage") != "done":
+        raise SystemExit(f"{pid} 当前阶段为 {st.get('stage')}（未达到 done），拒绝发布。")
+    verify_file = p["run"] / BUILD_DIR / "校验结果.json"
+    if verify_file.is_file() and not json.loads(verify_file.read_text(encoding="utf-8")).get("verified"):
+        raise SystemExit(f"{pid} 的校验结果.json 未通过 verified，拒绝发布。")
+    broken, wiki_broken = _check_vault_links(cfg, vault)
+    if broken != 0 or wiki_broken != 0:
+        raise SystemExit(f"{pid} 本地库仍有断链（原件 {broken} / Wiki {wiki_broken}），请修复后再发布。")
+
+    target_vault = shared_vault_root / vault.name
+    target_pkg = shared_pkg_root / f"{pid}_{safe_folder_name(row['公司名'])}_初筛包"
+    canonical_pkg = to_canonical_path(target_pkg, profile)
+    local_receipt = json.loads((vault / RECEIPT_REL).read_text(encoding="utf-8")) if (vault / RECEIPT_REL).is_file() else {}
+    local_build_id = local_receipt.get("build_id") or ""
+    local_pub_at = local_receipt.get("published_at") or ""
+
+    if DRY_RUN:
+        print(f"[DRY-RUN] {pid}: 初筛包 {p['package']} -> {target_pkg} (链接规范化: {canonical_pkg})；知识库 -> {target_vault}")
+        return None
+
+    target_vault.parent.mkdir(parents=True, exist_ok=True)
+    target_pkg.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_receipt = target_vault / RELEASE_RECEIPT_REL
+    old_kb_receipt = target_vault / RECEIPT_REL
+    is_existing = target_vault.is_dir() and (old_kb_receipt.is_file() or existing_receipt.is_file())
+    if is_existing:
+        if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
+            raise SystemExit(f"无法获取共享库写锁：{target_vault}")
+        shared_rec = json.loads(old_kb_receipt.read_text(encoding="utf-8")) if old_kb_receipt.is_file() else {}
+        shared_pub = shared_rec.get("published_at") or ""
+        if shared_pub and local_pub_at and shared_pub > local_pub_at and not force_merge:
+            raise SystemExit(f"{pid} 共享目录版本（{shared_pub}）比本地版本（{local_pub_at}）更新，拒绝覆盖；确认要合并请加 --force-merge。")
+        if not (p["run"] / BUILD_DIR).is_dir():
+            raise SystemExit(f"{pid} 共享目录已存在旧库且本机 run 目录已删，为防覆盖人工台账，请带 --vault <共享库> 重建后再发布。")
+        _copy_package_without_hardlinks(p["package"], target_pkg)
+        pub_cmd = [
+            sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "publish_vault.py")),
+            "--out", str(p["run"]), "--vault", str(target_vault),
+        ]
+        pub_proc = subprocess.run(pub_cmd, capture_output=True, text=True, encoding="utf-8",
+                                  env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+        if pub_proc.returncode != 0:
+            raise SystemExit(f"{pid} 合并发布到已有共享库失败：{pub_proc.stderr or pub_proc.stdout}")
+    else:
+        tmp_vault = shared_vault_root / f".tmp_{pid}_{os.getpid()}"
+        if tmp_vault.exists():
+            shutil.rmtree(long_path(tmp_vault))
+        shutil.copytree(long_path(vault), long_path(tmp_vault))
+        shutil.move(str(tmp_vault), str(target_vault))
+        if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
+            raise SystemExit(f"无法获取共享库写锁：{target_vault}")
+        _copy_package_without_hardlinks(p["package"], target_pkg)
+
+    # Relink vault file:// links to shared package (preferring canonical UNC when reachable locally, else relink local then rewrite UNC if needed)
+    relink_pkg_arg = canonical_pkg if Path(canonical_pkg).is_dir() else str(target_pkg)
+    relink_cmd = [
+        sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_relink.py")),
+        "--vault", str(target_vault), "--package", relink_pkg_arg,
+    ]
+    rel_proc = subprocess.run(relink_cmd, capture_output=True, text=True, encoding="utf-8",
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+    if rel_proc.returncode != 0:
+        raise SystemExit(f"{pid} 共享库链接修复失败：{rel_proc.stderr or rel_proc.stdout}")
+
+    sb, sw = _check_vault_links(cfg, target_vault)
+    if sb != 0 or sw != 0:
+        raise SystemExit(f"{pid} 发布到共享目录后仍检测到断链（原件 {sb} / Wiki {sw}），请排查后重试。")
+
+    # If mapped drive was used during relink while canonical UNC differs (e.g. K: -> \\fileserver\kb-share),
+    # normalize file:// URI prefix so every teammate can open originals regardless of drive letter.
+    if canonical_pkg != relink_pkg_arg:
+        scripts_dir = Path(cfg["skills_dir"]) / "compile-enterprise-knowledge" / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from kb_relink import relink_pages, record_place, keep_receipt  # type: ignore
+        pairs = {str(target_pkg): Path(canonical_pkg)}
+        changed = relink_pages(target_vault, pairs, False)
+        record_place(target_vault, pairs, False)
+        keep_receipt(target_vault, changed, False)
+
+    v_cfg_path = target_vault / "05_数据与审核/70_构建状态/kb-config.json"
+    v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
+    build_mode = "极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版")
+
+    rec = {
+        "schema": "release-receipt.v1",
+        "project_id": pid,
+        "company": row["公司名"],
+        "owner": row["负责人"],
+        "released_at": datetime.now().isoformat(timespec="seconds"),
+        "released_by_host": os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else "windows",
+        "build_id": local_build_id,
+        "build_mode": build_mode,
+        "shared_vault": str(target_vault),
+        "shared_package": str(target_pkg),
+        "canonical_package": canonical_pkg,
+        "broken_links": sb,
+        "wiki_broken": sw,
+    }
+    r_path = target_vault / RELEASE_RECEIPT_REL
+    r_path.parent.mkdir(parents=True, exist_ok=True)
+    r_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    reg_dir = profile.resolved_registry_dir()
+    if reg_dir:
+        reg_dir.mkdir(parents=True, exist_ok=True)
+        with (reg_dir / "releases.jsonl").open("a", encoding="utf-8", newline="\n") as rfh:
+            rfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    (work / "reports").mkdir(parents=True, exist_ok=True)
+    with (work / "reports" / RELEASE_LOG).open("a", encoding="utf-8", newline="\n") as lfh:
+        lfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    update_task(work, tasks, pid, 状态="已发布共享", 阶段="已发布共享", 问题类别="", 需人处理="",
+                最近说明=f"已发布至 {target_vault}")
+    log(f"{pid} 已安全发布到共享目录：{target_vault}")
+    return rec
+
+
+def _cleanup_project(cfg: dict[str, Any], pid: str) -> int:
+    """Remove local temporary run/ and _working/ directories for a released project; return bytes freed."""
+    p = proj_paths(cfg, pid)
+    freed = 0
+    for folder in (p["run"], p["working"]):
+        if folder.is_dir():
+            size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+            if DRY_RUN:
+                print(f"[DRY-RUN] 将清理 {folder}（约 {round(size / (1024**2), 1)} MB）")
+            else:
+                shutil.rmtree(long_path(folder))
+                freed += size
+    return freed
+
+
 def cmd_release(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
     work = Path(cfg["work_root"])
     profile_path = Path(args.storage_profile).resolve() if getattr(args, "storage_profile", "") else Path(cfg["storage_profile"])
@@ -1166,135 +1375,9 @@ def cmd_release(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, 
     if not chosen_pids:
         raise SystemExit("请用 --projects P-001,P-002 指定要发布的项目，或在 publish-selection.csv 的「发布」列填「是」。")
 
-    shared_vault_root = Path(profile.shared_vault_root)
-    shared_pkg_root = Path(profile.shared_package_root)
-    released: list[dict[str, Any]] = []
-
+    force_merge = bool(getattr(args, "force_merge", False))
     for pid in sorted(chosen_pids):
-        if pid not in tasks:
-            raise SystemExit(f"任务清单里找不到项目 {pid}")
-        row, p = tasks[pid], proj_paths(cfg, pid)
-        vault = staged_vault_of(cfg, pid)
-        if not vault:
-            raise SystemExit(f"{pid} 尚未生成本地知识库，无法发布。")
-        st = kb_stage(cfg, pid)
-        if st.get("stage") != "done":
-            raise SystemExit(f"{pid} 当前阶段为 {st.get('stage')}（未达到 done），拒绝发布。")
-        verify_file = p["run"] / BUILD_DIR / "校验结果.json"
-        if verify_file.is_file() and not json.loads(verify_file.read_text(encoding="utf-8")).get("verified"):
-            raise SystemExit(f"{pid} 的校验结果.json 未通过 verified，拒绝发布。")
-        broken, wiki_broken = _check_vault_links(cfg, vault)
-        if broken != 0 or wiki_broken != 0:
-            raise SystemExit(f"{pid} 本地库仍有断链（原件 {broken} / Wiki {wiki_broken}），请修复后再发布。")
-
-        target_vault = shared_vault_root / vault.name
-        target_pkg = shared_pkg_root / f"{pid}_{safe_folder_name(row['公司名'])}_初筛包"
-        canonical_pkg = to_canonical_path(target_pkg, profile)
-        local_receipt = json.loads((vault / RECEIPT_REL).read_text(encoding="utf-8")) if (vault / RECEIPT_REL).is_file() else {}
-        local_build_id = local_receipt.get("build_id") or ""
-        local_pub_at = local_receipt.get("published_at") or ""
-
-        if DRY_RUN:
-            print(f"[DRY-RUN] {pid}: 初筛包 {p['package']} -> {target_pkg} (链接规范化: {canonical_pkg})；知识库 -> {target_vault}")
-            continue
-
-        target_vault.parent.mkdir(parents=True, exist_ok=True)
-        target_pkg.parent.mkdir(parents=True, exist_ok=True)
-
-        existing_receipt = target_vault / RELEASE_RECEIPT_REL
-        old_kb_receipt = target_vault / RECEIPT_REL
-        is_existing = target_vault.is_dir() and (old_kb_receipt.is_file() or existing_receipt.is_file())
-        if is_existing:
-            if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
-                raise SystemExit(f"无法获取共享库写锁：{target_vault}")
-            shared_rec = json.loads(old_kb_receipt.read_text(encoding="utf-8")) if old_kb_receipt.is_file() else {}
-            shared_pub = shared_rec.get("published_at") or ""
-            if shared_pub and local_pub_at and shared_pub > local_pub_at and not getattr(args, "force_merge", False):
-                raise SystemExit(f"{pid} 共享目录版本（{shared_pub}）比本地版本（{local_pub_at}）更新，拒绝覆盖；确认要合并请加 --force-merge。")
-            if not (p["run"] / BUILD_DIR).is_dir():
-                raise SystemExit(f"{pid} 共享目录已存在旧库且本机 run 目录已删，为防覆盖人工台账，请带 --vault <共享库> 重建后再发布。")
-            _copy_package_without_hardlinks(p["package"], target_pkg)
-            pub_cmd = [
-                sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "publish_vault.py")),
-                "--out", str(p["run"]), "--vault", str(target_vault),
-            ]
-            pub_proc = subprocess.run(pub_cmd, capture_output=True, text=True, encoding="utf-8",
-                                      env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
-            if pub_proc.returncode != 0:
-                raise SystemExit(f"{pid} 合并发布到已有共享库失败：{pub_proc.stderr or pub_proc.stdout}")
-        else:
-            tmp_vault = shared_vault_root / f".tmp_{pid}_{os.getpid()}"
-            if tmp_vault.exists():
-                shutil.rmtree(long_path(tmp_vault))
-            shutil.copytree(long_path(vault), long_path(tmp_vault))
-            shutil.move(str(tmp_vault), str(target_vault))
-            if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
-                raise SystemExit(f"无法获取共享库写锁：{target_vault}")
-            _copy_package_without_hardlinks(p["package"], target_pkg)
-
-        # Relink vault file:// links to shared package (preferring canonical UNC when reachable locally, else relink local then rewrite UNC if needed)
-        relink_pkg_arg = canonical_pkg if Path(canonical_pkg).is_dir() else str(target_pkg)
-        relink_cmd = [
-            sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_relink.py")),
-            "--vault", str(target_vault), "--package", relink_pkg_arg,
-        ]
-        rel_proc = subprocess.run(relink_cmd, capture_output=True, text=True, encoding="utf-8",
-                                  env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
-        if rel_proc.returncode != 0:
-            raise SystemExit(f"{pid} 共享库链接修复失败：{rel_proc.stderr or rel_proc.stdout}")
-
-        sb, sw = _check_vault_links(cfg, target_vault)
-        if sb != 0 or sw != 0:
-            raise SystemExit(f"{pid} 发布到共享目录后仍检测到断链（原件 {sb} / Wiki {sw}），请排查后重试。")
-
-        # If mapped drive was used during relink while canonical UNC differs (e.g. K: -> \\fileserver\kb-share),
-        # normalize file:// URI prefix so every teammate can open originals regardless of drive letter.
-        if canonical_pkg != relink_pkg_arg:
-            scripts_dir = Path(cfg["skills_dir"]) / "compile-enterprise-knowledge" / "scripts"
-            if str(scripts_dir) not in sys.path:
-                sys.path.insert(0, str(scripts_dir))
-            from kb_relink import pair_packages, relink_pages, record_place, keep_receipt  # type: ignore
-            pairs = {str(target_pkg): Path(canonical_pkg)}
-            changed = relink_pages(target_vault, pairs, False)
-            record_place(target_vault, pairs, False)
-            keep_receipt(target_vault, changed, False)
-
-        v_cfg_path = target_vault / "05_数据与审核/70_构建状态/kb-config.json"
-        v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
-        build_mode = "极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版")
-
-        rec = {
-            "schema": "release-receipt.v1",
-            "project_id": pid,
-            "company": row["公司名"],
-            "owner": row["负责人"],
-            "released_at": datetime.now().isoformat(timespec="seconds"),
-            "released_by_host": os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else "windows",
-            "build_id": local_build_id,
-            "build_mode": build_mode,
-            "shared_vault": str(target_vault),
-            "shared_package": str(target_pkg),
-            "canonical_package": canonical_pkg,
-            "broken_links": sb,
-            "wiki_broken": sw,
-        }
-        r_path = target_vault / RELEASE_RECEIPT_REL
-        r_path.parent.mkdir(parents=True, exist_ok=True)
-        r_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-        reg_dir = profile.resolved_registry_dir()
-        if reg_dir:
-            reg_dir.mkdir(parents=True, exist_ok=True)
-            with (reg_dir / "releases.jsonl").open("a", encoding="utf-8", newline="\n") as rfh:
-                rfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        with (work / "reports" / RELEASE_LOG).open("a", encoding="utf-8", newline="\n") as lfh:
-            lfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-        update_task(work, tasks, pid, 状态="已发布共享", 阶段="已发布共享", 问题类别="", 需人处理="",
-                    最近说明=f"已发布至 {target_vault}")
-        released.append(rec)
-        log(f"{pid} 已安全发布到共享目录：{target_vault}")
-
+        _release_one(cfg, tasks, pid, profile, force_merge=force_merge)
     return 0
 
 
@@ -1304,15 +1387,7 @@ def cmd_cleanup(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, 
     for pid in pids:
         if tasks[pid]["状态"] != "已发布共享":
             continue
-        p = proj_paths(cfg, pid)
-        for folder in (p["run"], p["working"]):
-            if folder.is_dir():
-                size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
-                if DRY_RUN:
-                    print(f"[DRY-RUN] 将清理 {folder}（约 {round(size / (1024**2), 1)} MB）")
-                else:
-                    shutil.rmtree(long_path(folder))
-                    freed += size
+        freed += _cleanup_project(cfg, pid)
     print(f"清理完成，释放本机空间约 {round(freed / (1024 ** 2), 1)} MB。")
     return 0
 
@@ -1386,6 +1461,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--submitted-by", default="", help="提交人姓名（自动写入资料范围确认记录）")
         if name == "build":
             p.add_argument("--approval", default="", help="离线网页导出的 batch-approval.json 路径")
+            p.add_argument("--auto-release", action="store_true", help="建库达标后自动发布到共享目录并清理已发布项目的本机临时文件")
+            p.add_argument("--storage-profile", default="", help="存储配置文件路径（默认读取工作区 storage-profile.json）")
+            p.add_argument("--force-merge", action="store_true", help="自动发布时强制合并更新已有共享库")
         if name in {"release", "ship"}:
             p.add_argument("--storage-profile", default="", help="存储配置文件路径（默认读取工作区 storage-profile.json）")
             p.add_argument("--from-selection", action="store_true", help="从 publish-selection.csv 读取「发布=是」的项目")

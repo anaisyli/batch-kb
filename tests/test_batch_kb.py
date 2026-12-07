@@ -450,7 +450,7 @@ class BatchKbTests(unittest.TestCase):
 
             batch_kb.main(["prep", "--work-root", str(work)])
             self.assertEqual(batch_kb.load_tasks(work)["P-001"]["状态"], "待审阶段1")
-            self.assertTrue((work / "reports/01_建库预估总表.md").is_file())
+            self.assertFalse((work / "reports/01_建库预估总表.md").exists())
 
             p1_plan = work / "projects/P-001/run/04_知识库构建/stage1-plan.json"
             ap = root / "ap.json"
@@ -475,6 +475,86 @@ class BatchKbTests(unittest.TestCase):
             self.assertEqual(row["问题类别"], "官网")
             self.assertTrue((work / "reports/03_批量建库报告.md").is_file())
             self.assertTrue((work / "reports/publish-selection.csv").is_file())
+
+    def test_build_auto_release_and_cleanup_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            shared_root = root / "shared_share"
+            shared_vaults = shared_root / "01_Obsidian知识库"
+            shared_pkgs = shared_root / "02_初筛包归档"
+            profile_path = root / "storage-profile.json"
+            profile_path.write_text(
+                json.dumps({
+                    "shared_vault_root": str(shared_vaults),
+                    "shared_package_root": str(shared_pkgs),
+                    "shared_registry_dir": str(shared_root / "_hub/registry"),
+                    "max_reducto_pages_per_batch": 500,
+                    "max_reducto_pages_per_project": 200,
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            raw_root = root / "raw"
+            make_pdf(raw_root / "P-001_甲公司/产品.pdf", pages=2, landscape=False, text="ok " * 20)
+            make_pdf(raw_root / "P-002_乙公司/产品.pdf", pages=2, landscape=False, text="ok " * 20)
+
+            mock_script = root / "mock_agent.py"
+            mock_script.write_text(MOCK_AGENT_CODE, encoding="utf-8")
+
+            batch_kb.main([
+                "init", "--work-root", str(work), "--raw-root", str(raw_root),
+                "--skills-dir", str(SKILLS_ROOT), "--storage-profile", str(profile_path),
+            ])
+            cfg = json.loads((work / batch_kb.CONFIG_NAME).read_text(encoding="utf-8"))
+            cfg["agent_type"] = "generic_json"
+            cfg["agent_cmd"] = [sys.executable, str(mock_script)]
+            (work / batch_kb.CONFIG_NAME).write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            batch_kb.main(["prep", "--work-root", str(work), "--submitted-by", "测试员"])
+
+            # Pre-seed a newer shared vault for P-002 so auto-release blocks P-002 without affecting P-001
+            p2_newer = shared_vaults / "P-002_乙公司知识库" / batch_kb.RECEIPT_REL
+            p2_newer.parent.mkdir(parents=True, exist_ok=True)
+            p2_newer.write_text(
+                json.dumps({"build_id": "old", "build_stage": "full", "published_at": "2099-01-01T00:00:00"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            p1_plan = work / "projects/P-001/run/04_知识库构建/stage1-plan.json"
+            p2_plan = work / "projects/P-002/run/04_知识库构建/stage1-plan.json"
+            ap = root / "ap.json"
+            ap.write_text(
+                json.dumps({
+                    "schema": "batch-approval.v1", "approved_by": "测试员", "approved_at": "2026-12-07T17:30:00",
+                    "evidence": "确认开跑",
+                    "projects": {
+                        "P-001": {"project_id": "P-001", "plan_digest": sha(p1_plan), "mode": "极速版", "fallback_mineru": False, "d_decisions": []},
+                        "P-002": {"project_id": "P-002", "plan_digest": sha(p2_plan), "mode": "极速版", "fallback_mineru": False, "d_decisions": []},
+                    },
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            rc = batch_kb.main(["build", "--work-root", str(work), "--approval", str(ap), "--auto-release"])
+            self.assertEqual(rc, 0)
+
+            tasks = batch_kb.load_tasks(work)
+            self.assertEqual(tasks["P-001"]["状态"], "已发布共享")
+            self.assertFalse((work / "projects/P-001/run").exists())
+            self.assertFalse((work / "projects/P-001/_working").exists())
+            self.assertTrue((shared_vaults / "P-001_甲公司知识库" / batch_kb.RELEASE_RECEIPT_REL).is_file())
+
+            # P-002 was blocked from overwriting a newer shared vault and kept safely on local disk
+            self.assertEqual(tasks["P-002"]["状态"], "需人处理")
+            self.assertEqual(tasks["P-002"]["问题类别"], "发布拦截")
+            self.assertTrue((work / "projects/P-002/run").is_dir())
+
+            report_md = (work / "reports/03_批量建库报告.md").read_text(encoding="utf-8")
+            self.assertIn("批量建库与发布报告", report_md)
+            self.assertIn("✅ 成功并已发布共享：**1**", report_md)
+            self.assertIn("🔴 失败/需处理：**1**", report_md)
+            self.assertIn("✅ 已发布共享", report_md)
 
 
 if __name__ == "__main__":
