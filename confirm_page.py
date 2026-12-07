@@ -67,6 +67,19 @@ def group_d_items(
         else:
             doc_items.append(item)
 
+    def split(items: list[dict[str, Any]], default: str) -> list[dict[str, Any]]:
+        """Items already judged differently from the group default stay on their own line with that judgement."""
+        keep = []
+        for item in items:
+            judged = (existing_decisions or {}).get(item["item_id"], {}).get("decision")
+            if judged and judged != default:
+                doc_items.append(item)
+            else:
+                keep.append(item)
+        return keep
+
+    sys_items = split(sys_items, "drop")
+    archive_items = split(archive_items, "drop")
     groups: list[dict[str, Any]] = []
     if sys_items:
         groups.append({
@@ -99,6 +112,9 @@ def group_d_items(
             joined = " ".join(f"{x.get('name', '')} {x.get('screening', '')}" for x in items)
             def_dec = "ask_client" if re.search(r"客户|logo|门店|人物|第三方", joined, re.I) else "keep"
             def_reason = "需确认是否可公开使用" if def_dec == "ask_client" else "同目录产品/图纸素材，整组捞回"
+            items = split(items, def_dec)
+            if not items:
+                continue
             groups.append({
                 "group_id": f"grp-media-{len(groups) + 1}",
                 "group_kind": "media_folder",

@@ -119,6 +119,12 @@ def to_canonical_path(path: Path | str, profile: StorageProfile | None = None) -
         rest = m.group(2).replace("/", "\\")
         mappings = {k.upper().rstrip("\\/"): v.rstrip("\\/") for k, v in (profile.drive_mappings if profile else {}).items()}
         mapped = mappings.get(drive) or _wnet_unc_for_drive(drive)
+        if not mapped and profile and profile.canonical_unc_prefix:
+            # The shared roots' own drive letter stands for canonical_unc_prefix when nothing else resolves it.
+            shared_drives = {r[:2].upper() for r in (profile.shared_vault_root, profile.shared_package_root)
+                             if re.match(r"^[A-Za-z]:", r or "")}
+            if drive in shared_drives:
+                mapped = profile.canonical_unc_prefix.rstrip("\\/")
         if mapped:
             mapped_norm = "\\\\" + mapped.lstrip("\\/").replace("/", "\\") if mapped.startswith(("\\\\", "//")) else mapped
             suffix = rest if rest.startswith("\\") or not rest else "\\" + rest

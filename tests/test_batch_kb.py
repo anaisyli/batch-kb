@@ -580,5 +580,150 @@ class BatchKbTests(unittest.TestCase):
             self.assertEqual(prof.drive_mappings.get("K:"), "\\\\192.0.2.10\\kb-share")
 
 
+def write_csv(path: Path, rows: list[list[str]]) -> Path:
+    with path.open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["项目ID", "公司名", "官网", "负责人", "原始资料", "模式"])
+        w.writerows(rows)
+    return path
+
+
+class SafetyFixTests(unittest.TestCase):
+    def test_init_refuses_unsafe_ids_and_ids_reused_for_other_materials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            raw1, raw2 = root / "甲", root / "乙"
+            raw1.mkdir()
+            raw2.mkdir()
+            first = write_csv(root / "a.csv", [["P-001", "甲公司", "", "优化师A", str(raw1), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(first)]), 0)
+            # Same ID, same materials: a rerun is fine.
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(first)]), 0)
+
+            reused = write_csv(root / "b.csv", [["P-001", "乙公司", "", "优化师B", str(raw2), "极速版"]])
+            with self.assertRaises(SystemExit) as ctx:
+                batch_kb.main(["init", "--work-root", str(work), "--csv", str(reused)])
+            self.assertIn("P-001 已在这个工作区里", str(ctx.exception))
+            self.assertEqual(batch_kb.load_tasks(work)["P-001"]["原始资料"], str(raw1.resolve()))
+
+            unsafe = write_csv(root / "c.csv", [["../../outside", "坏编号", "", "优化师C", str(raw2), "极速版"]])
+            with self.assertRaises(SystemExit):
+                batch_kb.main(["init", "--work-root", str(work), "--csv", str(unsafe)])
+            self.assertNotIn("../../outside", batch_kb.load_tasks(work))
+            with self.assertRaises(SystemExit):
+                batch_kb.proj_paths({"work_root": str(work)}, "../../outside")
+
+    def test_safe_rmtree_never_leaves_its_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inside, outside = root / "project" / "run", root / "outside"
+            inside.mkdir(parents=True)
+            outside.mkdir()
+            for bad in (outside, root / "project" / ".." / "outside", root / "project"):
+                with self.assertRaises(SystemExit):
+                    batch_kb.safe_rmtree(bad, root / "project")
+            self.assertTrue(outside.is_dir())
+            batch_kb.safe_rmtree(inside, root / "project")
+            self.assertFalse(inside.exists())
+
+    def _stage1_project(self, root: Path) -> tuple[Path, Path]:
+        work = root / "work"
+        raw = root / "raw"
+        raw.mkdir()
+        csv_in = write_csv(root / "p.csv", [["P-001", "甲公司", "", "优化师A", str(raw), "极速版"]])
+        batch_kb.main(["init", "--work-root", str(work), "--csv", str(csv_in), "--skills-dir", str(SKILLS_ROOT)])
+        build = work / "projects/P-001/run" / batch_kb.BUILD_DIR
+        build.mkdir(parents=True)
+        plan = build / "stage1-plan.json"
+        plan.write_text(json.dumps({"summary": {"reducto_pages": 5}}), encoding="utf-8")
+        (work / "projects/P-001" / batch_kb.CARD_NAME).write_text("# 确认卡\n", encoding="utf-8")
+        cfg = json.loads((work / batch_kb.CONFIG_NAME).read_text(encoding="utf-8"))
+        cfg["max_reducto_pages_per_project"] = 10
+        (work / batch_kb.CONFIG_NAME).write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        return work, plan
+
+    def _approval(self, path: Path, project: dict) -> Path:
+        path.write_text(json.dumps({"schema": "batch-approval.v1", "approved_by": "优化师A", "evidence": "确认开跑",
+                                    "projects": {"P-001": {"project_id": "P-001", "mode": "极速版", "fallback_mineru": False,
+                                                           "d_decisions": [], **project}}}, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_approval_without_plan_fingerprint_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _ = self._stage1_project(root)
+            ap = self._approval(root / "ap.json", {"plan_digest": ""})
+            self.assertEqual(batch_kb.main(["build", "--work-root", str(work), "--approval", str(ap)]), 0)
+            row = batch_kb.load_tasks(work)["P-001"]
+            self.assertEqual(row["状态"], "待审阶段1")
+            self.assertEqual(row["问题类别"], "计划指纹缺失")
+
+    def test_reducto_cap_counts_rescued_d_files(self) -> None:
+        """The plan summary says 5 Reducto pages; the approved D file adds 9, so 14 > cap 10 must stop."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, plan = self._stage1_project(root)
+            ap = self._approval(root / "ap.json", {"plan_digest": sha(plan),
+                                                   "d_decisions": [{"item_id": "d-cat", "decision": "keep"}]})
+            calls: list[list[str]] = []
+
+            def fake_run_json(cmd: list[str], timeout: int = 600):
+                calls.append(cmd)
+                if "status" in cmd:
+                    return {"stage": "stage1_plan"}, ""
+                return {"effective_pages": {"reducto_pages": 14}}, ""
+
+            from unittest import mock
+            with mock.patch.object(batch_kb, "run_json", fake_run_json):
+                self.assertEqual(batch_kb.main(["build", "--work-root", str(work), "--approval", str(ap)]), 0)
+            dry = next(c for c in calls if "apply-plan" in c)
+            self.assertIn("--dry-run", dry)
+            self.assertIn("--express", dry)
+            self.assertTrue(Path(dry[dry.index("--d-decisions") + 1]).is_file())
+            row = batch_kb.load_tasks(work)["P-001"]
+            self.assertEqual(row["问题类别"], "费用")
+            self.assertIn("14 页", row["需人处理"])
+
+    def test_shared_package_sync_drops_withdrawn_files_but_keeps_original_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = root / "local_pkg", root / "shared_pkg"
+            for rel in ("A-原文保留/a.pdf", "审计记录/package-manifest.json"):
+                (src / rel).parent.mkdir(parents=True, exist_ok=True)
+                (src / rel).write_text(rel, encoding="utf-8")
+            (dst / "A-原文保留").mkdir(parents=True)
+            (dst / "A-原文保留/withdrawn.pdf").write_text("old", encoding="utf-8")
+            alias = dst / "审计记录/按知识库名字/产品资料-手册.pdf"
+            alias.parent.mkdir(parents=True)
+            alias.write_text("alias", encoding="utf-8")
+
+            removed = batch_kb._copy_package_without_hardlinks(src, dst)
+            self.assertEqual(removed, ["A-原文保留/withdrawn.pdf"])
+            self.assertFalse((dst / "A-原文保留/withdrawn.pdf").exists())
+            self.assertTrue((dst / "A-原文保留/a.pdf").is_file())
+            self.assertTrue(alias.is_file())
+
+    def test_media_group_keeps_earlier_stricter_judgements(self) -> None:
+        d_items = [{"item_id": f"m{i}", "name": f"{i}.jpg", "folder": "现场图", "suffix": ".jpg"} for i in range(1, 5)]
+        groups = confirm_page.group_d_items(d_items, {"m2": {"decision": "drop", "reason": "模糊废片"},
+                                                      "m3": {"decision": "ask_client", "reason": "有人物"}})
+        media = next(g for g in groups if g["group_kind"] == "media_folder")
+        self.assertEqual({x["item_id"] for x in media["items"]}, {"m1", "m4"})
+        singles = {g["items"][0]["item_id"]: g["default_decision"] for g in groups if g["group_kind"] == "document"}
+        self.assertEqual(singles, {"m2": "drop", "m3": "ask_client"})
+
+    def test_canonical_unc_prefix_stands_in_for_unresolved_shared_drive(self) -> None:
+        profile = storage_utils.StorageProfile(shared_vault_root="Q:\\01_Obsidian知识库",
+                                               shared_package_root="Q:\\02_初筛包归档",
+                                               canonical_unc_prefix="\\\\192.0.2.10\\kb-share")
+        from unittest import mock
+        with mock.patch.object(storage_utils, "_wnet_unc_for_drive", return_value=None):
+            self.assertEqual(storage_utils.to_canonical_path("Q:\\02_初筛包归档\\P-001", profile),
+                             "\\\\192.0.2.10\\kb-share\\02_初筛包归档\\P-001")
+            # A drive that is not the shared root's is left alone.
+            self.assertNotIn("kb-share", storage_utils.to_canonical_path("R:\\other", profile))
+
+
 if __name__ == "__main__":
     unittest.main()
