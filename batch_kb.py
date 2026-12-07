@@ -872,6 +872,10 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
 
 def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]], *, do_plan: bool = True) -> int:
     pids = selected_pids(tasks, args.only)
+    if do_plan and not DRY_RUN and not stop_requested(cfg):
+        est_json = Path(cfg["work_root"]) / "reports" / "01_建库预估总表.json"
+        if not est_json.is_file():
+            cmd_estimate(args, cfg, tasks)
     submitter = getattr(args, "submitted_by", "") or "optimizer"
     workers = args.workers or int(cfg.get("workers", 1))
     run_pool(pids, lambda pid: _prep_one(cfg, tasks, pid, submitter, do_plan), workers)
@@ -1001,6 +1005,8 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
                     需人处理=f"跑满 {max_rounds} 轮仍未完成，重跑 build 可续上")
 
     run_pool(runnable, worker, args.workers or int(cfg.get("workers", 1)))
+    if not DRY_RUN:
+        cmd_report(args, cfg, tasks)
     return 0
 
 

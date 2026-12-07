@@ -450,6 +450,7 @@ class BatchKbTests(unittest.TestCase):
 
             batch_kb.main(["prep", "--work-root", str(work)])
             self.assertEqual(batch_kb.load_tasks(work)["P-001"]["状态"], "待审阶段1")
+            self.assertTrue((work / "reports/01_建库预估总表.md").is_file())
 
             p1_plan = work / "projects/P-001/run/04_知识库构建/stage1-plan.json"
             ap = root / "ap.json"
@@ -472,6 +473,8 @@ class BatchKbTests(unittest.TestCase):
             row = batch_kb.load_tasks(work)["P-001"]
             self.assertEqual(row["状态"], "需人处理")
             self.assertEqual(row["问题类别"], "官网")
+            self.assertTrue((work / "reports/03_批量建库报告.md").is_file())
+            self.assertTrue((work / "reports/publish-selection.csv").is_file())
 
 
 if __name__ == "__main__":

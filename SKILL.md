@@ -1,6 +1,6 @@
 ---
 name: batch-kb
-description: 面向优化师的批量建库助手（自动串联 prepare-seo-knowledge-materials 与 compile-enterprise-knowledge）。适合一次处理多个客户项目：开跑前评估资料规模/预计用时/Token/本机空间、一键批量初筛与阶段1预检、生成离线《批次确认与D类勾选页.html》、按磁盘断点自动批量建库（极速版全读画册与PPT、照常自动消化待办，仅跳过逐页看图挑错和双确认网页）、输出统一报告，以及自选达标库安全发布到共享目录并规范化共享链接。
+description: 面向优化师的批量建库助手（自动串联 prepare-seo-knowledge-materials 与 compile-enterprise-knowledge）。适合一次处理多个客户项目：自动评估规模/用时/Token、批量初筛与阶段1预检并生成离线《批次确认与D类勾选页.html》、按磁盘断点自动批量建库（极速版全读画册与PPT、照常自动消化待办，仅跳过逐页看图挑错和双确认网页）、自动生成统一建库报告，以及自选达标库安全发布到共享目录并规范化共享链接。
 ---
 
 # 批量建库助手（优化师端）
@@ -10,17 +10,17 @@ description: 面向优化师的批量建库助手（自动串联 prepare-seo-kno
 ## 什么时候用它？
 
 - **1–2 个项目**：直接用 `prepare-seo-knowledge-materials` + `compile-enterprise-knowledge` 单跑即可，不用开批量。
-- **3 个及以上项目**：使用本 Skill（`batch-kb`），只需填一次项目目录、勾一次确认网页，AI 会在后台自动串联“初筛 → 预检 → 建库 → 出报告 → 挑库上传共享盘”。
+- **3 个及以上项目**：使用本 Skill（`batch-kb`），只需要发 **1 句开工 Prompt**，后台自动串联“预估 → 初筛 → 阶段 1 预检 → 建库 → 出报告”，你只在两个关键节点拍板即可。
 
 ## 配套依赖与一键安装 / 更新（不用一个一个装）
 
-本 Skill 会在后台调用另外两个 Skill，只需在首次使用或需要更新时，直接复制下方这段发给 AI 一口气装好 / 更新到最新版：
+本 Skill 会在后台调用另外两个 Skill，只需在首次使用或需要更新时，复制下方这段发给 AI 一口气装好 / 更新到最新版：
 
 ```text
 帮我一口气安装或更新「批量建库 3 件套」Skill 到我的本地 skills 目录（只管安装和更新，先不要跑任何项目）：
-1. https://github.com/anaisyli/batch-kb
-2. https://github.com/anaisyli/prepare-seo-knowledge-materials
-3. https://github.com/anaisyli/compile-enterprise-knowledge
+1. batch-kb：https://github.com/anaisyli/batch-kb
+2. prepare-seo-knowledge-materials：https://github.com/anaisyli/prepare-seo-knowledge-materials
+3. compile-enterprise-knowledge：https://github.com/anaisyli/compile-enterprise-knowledge
 
 逐个处理：如果本机还没装就克隆/下载进去；如果已经是 git 仓库就 git pull --ff-only；如果是以前直接下载的文件夹（非 git）就从对应 GitHub 仓库拉取最新版覆盖更新。完成后汇报 3 个 Skill 各自的状态；若离线或某一项失败，提醒我即可。
 ```
@@ -29,77 +29,48 @@ description: 面向优化师的批量建库助手（自动串联 prepare-seo-kno
 
 ---
 
-## 优化师日常 5 段直接复制 Prompt（不用记命令）
+## 一键开工 Prompt（发这 1 句就行，不用分步发指令）
 
-把下面 `<...>` 换成你的实际目录和名字，直接发给 AI 即可：
-
-### 第 1 步：扫描项目并生成《建库预估总表》（不花 Token）
+把下面 `<...>` 换成你的实际目录、名字和共享目录（不需要共用某些项可删掉对应行），直接发给 AI：
 
 ```text
-用 $batch-kb 初始化批量工作区 `<批量工作区路径>`，原始资料在 `<资料根目录路径>`（如果各项目文件夹命名不规则，请先帮我按我提供的路径列表生成导入清单 CSV）。
-先做只读体检和开跑前预估，生成《01_建库预估总表》，告诉我每个项目大概有多少文件、多少页画册/PPT、预计时间和大致 Token 范围，以及我电脑剩余空间够不够。不要调用任何付费 API 或开始建库。
-开始前先检查本机 batch-kb、prepare-seo-knowledge-materials、compile-enterprise-knowledge 是否为 GitHub 最新版并按需更新；若有更新请重读对应 SKILL.md 再执行；若离线则提醒我一声后用现有版本继续。
+使用 $batch-kb 帮我批量处理这批客户项目的知识库建设：
+- 批量工作区：`<批量工作区路径>`
+- 原始资料目录：`<资料根目录路径>`（若项目文件夹命名不规则，请先帮我整理成导入清单 CSV）
+- 提交人：`<你的名字>`
+- 共享目标目录 / 存储配置：`<storage-profile.json 路径或共享服务器路径>`
+
+请按以下两段自动推进（不要改动客户原文件，先全部建在本机待发布区）：
+1. 开始前先一口气检查并按需更新下面 3 个 Skill（若是 git 仓库就 git pull --ff-only，否则从各自 GitHub 仓库拉取最新版覆盖；有更新就重读对应 SKILL.md；若离线则提醒我一声后按现有版本继续）：
+   - batch-kb：https://github.com/anaisyli/batch-kb
+   - prepare-seo-knowledge-materials：https://github.com/anaisyli/prepare-seo-knowledge-materials
+   - compile-enterprise-knowledge：https://github.com/anaisyli/compile-enterprise-knowledge
+2. 自动完成初始化、空间/页数/用时预估、批量初筛（自动写入我的资料范围确认声明）以及阶段 1 预检，单个项目卡住时记录断点并跳过继续其余项目；然后把《01_建库预估总表》和离线《批次确认与D类勾选页.html》路径交给我，在这里停下等我勾选。
+3. 等我发回导出的 `batch-approval.json` 后，自动批量建库到本机待发布区（同样遇卡跳过并保留断点），全部完成后自动生成《03_批量建库报告》和 `publish-selection.csv` 汇报给我；我确定要发布的达标项目名单后，再先 `--dry-run` 预览规范化 UNC 链接并正式发布到共享目录，发布完清理已发布项目的本机临时文件释放空间。
 ```
 
-### 第 2 步：一键串联初筛 + 阶段 1 预检，出离线勾选网页
+### 发完上面这 1 句后，你只需要拍板 2 次：
 
-```text
-使用 $batch-kb 对工作区 `<批量工作区路径>` 执行批量初筛和阶段 1 预检（提交人：<你的名字>）。
-要求：
-1. 自动保留我的资料范围确认声明，绝不改动原始文件；
-2. 遇到单个项目缺失、报错或需要我确认时，自动记入断点并跳过，继续把其他能跑的项目先筛完预检；
-3. 全部预检完成后生成离线《批次确认与D类勾选页.html》，把网页路径发给我（不要直接开始建库）。
-```
+1. **第 1 次停下（刚筛完、还没花建库 Token）**：AI 递给你《01_建库预估总表》和离线《批次确认与D类勾选页.html》。你双击打开网页选好每个项目走 **极速版（默认）** 或 **完整版**、批量勾选 D 类去留，点 **「导出确认文件」** 把 `batch-approval.json` 发给 AI。
+2. **第 2 次停下（全部建库完成）**：AI 递给你《03_批量建库报告》汇总结果。你在回复里直接告诉 AI 要发布哪几个达标项目（或在 `reports/publish-selection.csv` 把「发布」列填 `是`），AI 预览确认后一键传上共享盘并清理本机临时空间。
 
-> AI 跑完后，双击打开生成的 `reports/批次确认与D类勾选页.html`：
-> - 勾选每个项目走 **极速版**（推荐默认：读全画册/PPT + 自动消化待办，只跳过人工逐页看图挑错和双网页）或 **完整版**；
-> - 批量勾选被分到 D 类的文件哪些要 **捞回保留**、哪些 **排除**；
-> - 点网页里的 **「导出确认文件」**，保存 `batch-approval.json`。
-
-### 第 3 步：读取 `batch-approval.json` 批量建库 + 出统一报告
-
-```text
-使用 $batch-kb 读取我导出的确认文件 `<batch-approval.json 路径>`，对工作区 `<批量工作区路径>` 执行批量建库（先建到本机待发布库，不要直接动共享盘）。
-遇到需要人工干预或失败的项目就停下那一个、记好原因并继续跑完其余项目。跑完后生成统一的《03_批量建库报告》和《publish-selection.csv》，给我汇报每个项目的完成情况、实际耗时/Token 和达标建议。
-```
-
-### 第 4 步：自选达标库发布到共享目录 & 清理本机空间
-
-先打开 `reports/publish-selection.csv`，把你认可达标的项目那一行的 **「发布」** 列改成 `是`（也可以直接在话术里点名哪几个项目号），然后发：
-
-```text
-使用 $batch-kb 从 `<批量工作区路径>` 的 publish-selection.csv 读取我标记为“是”的达标项目（共享存储配置在 `<storage-profile.json 路径或共享服务器路径>`）：
-1. 先用 --dry-run 预览即将发布的目标目录和规范化后的共享原件链接，发我确认；
-2. 我确认后再正式发布到共享目录，并校验断链数为 0；
-3. 发布成功后，把已发布项目的本机临时运行目录（run/ 与 _working/）清理掉释放硬盘空间。
-```
-
-### 第 5 步：随时安全暂停 / 断点续跑
-
-- **中途想暂停（比如快下班或想让电脑休息）**：直接在聊天里说 `用 $batch-kb 安全暂停工作区 <批量工作区路径>`（或在 `<批量工作区路径>` 根目录下新建一个名叫 `STOP` 的空文件），正在跑的那一步落盘后会自动优雅停下。
-- **下次继续**：删掉 `STOP` 文件（如果有），然后说：
-  ```text
-  用 $batch-kb 继续推进工作区 `<批量工作区路径>`，只看已有断点继续跑未完成的任务，并先汇报当前状态。
-  ```
+> **中途想安全暂停 / 下次续跑怎么办？**  
+> 随时对 AI 说 `用 $batch-kb 安全暂停工作区 <批量工作区路径>`（或在工作区根目录新建一个名叫 `STOP` 的空文件），当前一步落盘后即停；下次删掉 `STOP` 后说：`用 $batch-kb 继续推进工作区 <批量工作区路径>`，直接从硬盘断点接着跑。
 
 ---
 
 ## 底层 CLI 命令速查（供 Agent 在后台执行）
 
-> 非编程背景的优化师**不需要自己敲下面这些命令**——发上面第 1–5 步的白话 Prompt，AI 会在后台自动按序调用：
+> 优化师不需要自己敲命令；Agent 在后台按顺序调用以下脚本（`prep` 已自动串联缺失的 `estimate`，`build` 已自动串联生成 `report`）：
 
-1. **初始化 & 环境体检**：
-   - `python batch_kb.py init --work-root <工作区> --raw-root <资料根目录>`（命名不规则时改用 `--csv projects.csv`，支持 `--storage-profile <storage-profile.json>`）
-   - `python batch_kb.py doctor --work-root <工作区>`
-2. **开跑前估算（不花 Token）**：
-   - `python batch_kb.py estimate --work-root <工作区>` → 输出 `reports/01_建库预估总表.md/.csv/.json`
-3. **一键串联初筛 + 阶段 1 预检**：
-   - `python batch_kb.py prep --work-root <工作区> --submitted-by "<你的名字>"`（可选 `--projects P-001,P-002`、`--workers N`、`--dry-run`）
-   - 完成后输出 `reports/批次确认与D类勾选页.html`（打开确认后导出 `batch-approval.json`）。
-4. **批量建库 & 出统一报告**：
-   - `python batch_kb.py build --work-root <工作区> --approval <batch-approval.json>`（中途新建空文件 `STOP` 可安全停下，重跑自动续跑）
-   - `python batch_kb.py report --work-root <工作区>` → 输出 `reports/03_批量建库报告.md` 与 `reports/publish-selection.csv`
-5. **自选达标库发布共享目录 & 清理本机临时空间**：
+1. **初始化（支持任意目录结构 `--csv`）**：
+   - `python batch_kb.py init --work-root <工作区> --raw-root <资料根目录>`（或 `--csv projects.csv`，可选 `--storage-profile <storage-profile.json>`）
+   - 环境检查：`python batch_kb.py doctor --work-root <工作区>`
+2. **一并完成预估 + 批量初筛 + 阶段 1 预检 → 输出离线勾选页**：
+   - `python batch_kb.py prep --work-root <工作区> --submitted-by "<你的名字>"`（自动先生成 `reports/01_建库预估总表.*`，再跑初筛与阶段 1 预检并输出 `reports/批次确认与D类勾选页.html`；也可按需单独重跑 `python batch_kb.py estimate --work-root <工作区>`）
+3. **批量建库 + 自动出统一报告**：
+   - `python batch_kb.py build --work-root <工作区> --approval <batch-approval.json>`（完成后自动生成 `reports/03_批量建库报告.md` 与 `reports/publish-selection.csv`；也可随时单独执行 `python batch_kb.py report --work-root <工作区>`）
+4. **自选达标库发布共享目录 & 清理本机临时空间**：
    - 预览：`python batch_kb.py release --work-root <工作区> --from-selection --dry-run`（或 `--projects P-001,P-002`）
    - 正式发布：`python batch_kb.py release --work-root <工作区> --from-selection`（已有同项目库时需明确授权或 `--force-merge` 走 `publish_vault.py` 合并归档）
    - 清理本机临时文件：`python batch_kb.py cleanup --work-root <工作区>`（仅删已发布项目的 `run/` 与 `_working/`，保留正式初筛包与知识库）
