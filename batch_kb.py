@@ -1,0 +1,1424 @@
+#!/usr/bin/env python3
+"""面向优化师的批量建库调度 CLI（纯 Python 标准库，兼容 Windows 与 Linux）。
+
+主流程（4 步完成一批项目）：
+  1. init     初始化工作区（支持 --raw-root 扫描或 --csv 导入任意命名文件夹）
+  2. estimate 开跑前单表预估（文件量、页数、预计耗时、Token 区间、本机空间检查）
+  3. prep     一键串联：批量初筛 + 校验 + 阶段1预检，并自动生成《批次确认与D类勾选页.html》
+  4. build    读入确认结果，按磁盘断点续跑至本机待发布库（极速版默认全读画册/PPT）
+  5. report   生成统一批量建库报告与发布选择表
+  6. release  自选达标知识库成对发布到共享目录，自动修复 UNC 原件链接并防覆盖老库
+  7. cleanup  清理已发布项目的临时 run/_working 目录释放本机空间
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from confirm_page import build_batch_confirm_html, group_d_items, load_batch_approval  # noqa: E402
+from estimator import estimate_project, load_weights, render_estimate_reports  # noqa: E402
+from storage_utils import (  # noqa: E402
+    BatchLock,
+    StorageProfile,
+    check_disk_space,
+    kill_tree,
+    load_storage_profile,
+    long_path,
+    save_storage_profile,
+    to_canonical_path,
+)
+
+
+CONFIG_NAME = "batch-config.json"
+TASKS_NAME = "tasks.csv"
+LEGACY_TASKS_NAME = "任务清单.csv"
+STORAGE_PROFILE_NAME = "storage-profile.json"
+WEIGHTS_NAME = "estimator-weights.json"
+SCREEN_APPROVAL = "批准-初筛.txt"
+BUILD_APPROVAL = "批准-建库.txt"
+SUMMARY_MD = "02_阶段1汇总确认表.md"
+SUMMARY_CSV = "02_阶段1汇总确认表.csv"
+CONFIRM_HTML = "批次确认与D类勾选页.html"
+REPORT_MD = "03_批量建库报告.md"
+REPORT_CSV = "03_批量建库报告.csv"
+REPORT_JSON = "03_批量建库报告.json"
+PUBLISH_CSV = "publish-selection.csv"
+RELEASE_LOG = "04_发布记录.jsonl"
+STOP_FILE = "STOP"
+SCHEMA_FILE = ".result-schema.json"
+CARD_NAME = "阶段1确认卡.md"
+PLACEHOLDER = "【请填写"
+
+PROJECT_DIR = re.compile(r"^(P-\d{3,4})[_\-\s]+(.+)$")
+PROJECT_ID = re.compile(r"P-(\d{3,4})")
+PROJECT_RANGE = re.compile(r"P-(\d{3,4})\s*[~～至到—–-]\s*P-(\d{3,4})")
+
+COLUMNS = [
+    "项目ID", "公司名", "官网", "负责人", "原始资料", "模式", "跳过",
+    "状态", "阶段", "最近说明", "需人处理", "问题类别", "更新时间",
+]
+BUILD_DIR = "04_知识库构建"
+RECEIPT_REL = Path("05_数据与审核/50_运行记录/compile-enterprise-knowledge-receipt.json")
+RELEASE_RECEIPT_REL = Path("05_数据与审核/50_运行记录/release-receipt.json")
+
+DEFAULT_AGENT = [
+    "codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check",
+    "-c", "sandbox_workspace_write.network_access=true",
+    "-c", "shell_environment_policy.ignore_default_excludes=true",
+]
+RESULT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["done", "continue", "need_human", "failed"]},
+        "stage": {"type": "string"},
+        "summary": {"type": "string"},
+        "human_action": {"type": "string"},
+    },
+    "required": ["status", "stage", "summary", "human_action"],
+    "additionalProperties": False,
+}
+UNATTENDED = """
+这是无人值守的批量运行，没有人能实时回答问题：
+- 不要停下来等用户回复。能按 Skill 规则自己判断的，自己判断并落盘。
+- 只有遇到 Skill 规定必须由人决定的事才停下，status 回 need_human，并在 human_action 写清楚要人做什么（如：授权范围不清、云端识别页数或费用超限、Token 失效或额度用完、官网完全抓不到、必须人工拍板的高风险待办）。
+- 客户确认网页只生成、不发送；不要联系客户。
+- 结束时只按要求的 JSON 格式回报：status（done / continue / need_human / failed）、stage（当前阶段）、summary（一两句话）、human_action（没有就写空字符串）。
+"""
+
+STAGE_CN = {
+    "not_started": "未开始建库",
+    "stage1_plan": "阶段1",
+    "stage2_extract": "阶段2",
+    "stage3_page_check": "阶段3",
+    "stage4_governance": "阶段4",
+    "stage5_curate_publish": "阶段5",
+    "done": "已建库(本地)",
+    "status_error": "状态查询失败",
+}
+
+_io_lock = threading.Lock()
+DRY_RUN = False
+
+
+def now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def log(msg: str) -> None:
+    with _io_lock:
+        print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(long_path(path), "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_folder_name(name: str) -> str:
+    cleaned = re.sub(r'[<>:"|?*\\/\x00-\x1f]', "_", (name or "").strip()).strip(" .")
+    return cleaned[:70] or "company"
+
+
+# ---------- 配置与任务表 ----------
+
+def load_config(work_root: Path) -> dict[str, Any]:
+    path = work_root / CONFIG_NAME
+    if not path.is_file():
+        raise SystemExit(f"找不到 {path}，请先运行 init。")
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg["work_root"] = str(work_root)
+    cfg.setdefault("staged_vault_root", str(work_root / "staged_vaults"))
+    cfg.setdefault("storage_profile", str(work_root / STORAGE_PROFILE_NAME))
+    cfg.setdefault("agent_type", "codex")
+    cfg.setdefault("max_reducto_pages_per_batch", 500)
+    cfg.setdefault("max_reducto_pages_per_project", 200)
+    return cfg
+
+
+def tasks_file_path(work_root: Path) -> Path:
+    new = work_root / TASKS_NAME
+    legacy = work_root / LEGACY_TASKS_NAME
+    if new.is_file() or not legacy.is_file():
+        return new
+    return legacy
+
+
+def load_tasks(work_root: Path) -> dict[str, dict[str, str]]:
+    path = tasks_file_path(work_root)
+    if not path.is_file():
+        return {}
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        rows = {}
+        for row in csv.DictReader(fh):
+            pid = (row.get("项目ID") or "").strip()
+            if not pid:
+                continue
+            item = {c: (row.get(c) or "").strip() for c in COLUMNS}
+            if not item["模式"] and row.get("极简版"):
+                item["模式"] = "极简版" if row.get("极简版") == "是" else "完整版"
+            if not item["模式"]:
+                item["模式"] = "极速版"
+            if not item["跳过"]:
+                item["跳过"] = "否"
+            rows[pid] = item
+        return rows
+
+
+def save_tasks(work_root: Path, tasks: dict[str, dict[str, str]]) -> None:
+    path = work_root / TASKS_NAME
+    with _io_lock:
+        try:
+            with path.open("w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=COLUMNS)
+                writer.writeheader()
+                writer.writerows(tasks[k] for k in sorted(tasks))
+        except PermissionError:
+            print(f"!! 写不进 {path.name}（可能正被 Excel 打开）。进度已保存在磁盘，关掉 Excel 后运行 status 会同步。", flush=True)
+
+
+def update_task(work_root: Path, tasks: dict[str, dict[str, str]], pid: str, **fields: str) -> None:
+    with _io_lock:
+        tasks[pid].update({k: v for k, v in fields.items() if k in COLUMNS}, 更新时间=now())
+    save_tasks(work_root, tasks)
+
+
+def default_skills_dir() -> Path:
+    for candidate in (Path.home() / ".codex" / "skills", Path.home() / ".agents" / "skills", HERE.parent):
+        if (candidate / "prepare-seo-knowledge-materials" / "SKILL.md").is_file():
+            return candidate.resolve()
+    return (Path.home() / ".codex" / "skills").resolve()
+
+
+# ---------- 路径、缓存校验与阶段检测 ----------
+
+def proj_paths(cfg: dict[str, Any], pid: str) -> dict[str, Path]:
+    base = Path(cfg["work_root"]) / "projects" / pid
+    # Backward compatibility with older layout directly under work_root/<PID>
+    legacy_base = Path(cfg["work_root"]) / pid
+    if legacy_base.is_dir() and not base.exists():
+        base = legacy_base
+    return {
+        "base": base,
+        "package": base / "02_初筛包",
+        "working": base / "_working",
+        "run": base / "run",
+        "logs": base / "logs",
+        "card": base / CARD_NAME,
+        "verify_cache": base / ".verify-cache.json",
+        "metrics": base / "metrics.jsonl",
+        "state": base / "project-state.json",
+    }
+
+
+def find_vault(vault_root: Path, pid: str) -> Path | None:
+    if not vault_root.is_dir():
+        return None
+    hits = sorted(p for p in vault_root.glob(f"{pid}_*") if p.is_dir())
+    return hits[0] if hits else None
+
+
+def staged_vault_of(cfg: dict[str, Any], pid: str) -> Path | None:
+    return find_vault(Path(cfg["staged_vault_root"]), pid)
+
+
+def skill_script(cfg: dict[str, Any], skill: str, name: str) -> Path:
+    return Path(cfg["skills_dir"]) / skill / "scripts" / name
+
+
+def run_json(cmd: list[str], timeout: int = 600) -> tuple[dict[str, Any] | None, str]:
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return None, "超时"
+    try:
+        return json.loads(proc.stdout), ""
+    except json.JSONDecodeError:
+        return None, (proc.stderr or proc.stdout)[-400:].strip()
+
+
+def package_ok(cfg: dict[str, Any], pid: str, *, use_cache: bool = True) -> bool:
+    p = proj_paths(cfg, pid)
+    manifest = p["package"] / "审计记录" / "package-manifest.json"
+    if not manifest.is_file():
+        return False
+    manifest_hash = sha256_file(manifest)
+    if use_cache and p["verify_cache"].is_file():
+        try:
+            cached = json.loads(p["verify_cache"].read_text(encoding="utf-8"))
+            if cached.get("manifest_sha256") == manifest_hash and cached.get("verified") is True:
+                return True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    cmd = [sys.executable, str(skill_script(cfg, "prepare-seo-knowledge-materials", "verify_package.py")), str(p["package"])]
+    for flag, name in (("--extract-status", "extract-status.json"), ("--mail-candidates", "mail-candidates.jsonl")):
+        found = sorted(p["working"].rglob(name)) if p["working"].is_dir() else []
+        if found:
+            cmd += [flag, str(found[-1])]
+    data, _ = run_json(cmd)
+    ok = bool(data and data.get("verified"))
+    p["verify_cache"].parent.mkdir(parents=True, exist_ok=True)
+    p["verify_cache"].write_text(
+        json.dumps({"manifest_sha256": manifest_hash, "verified": ok, "checked_at": now()}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return ok
+
+
+def kb_stage(cfg: dict[str, Any], pid: str) -> dict[str, Any]:
+    p = proj_paths(cfg, pid)
+    vault = staged_vault_of(cfg, pid)
+    if not (p["run"] / BUILD_DIR).is_dir():
+        if vault and (vault / RECEIPT_REL).is_file():
+            return {"stage": "done", "verified": True, "published": True, "gate": "none", "from_vault_only": True}
+        return {"stage": "not_started", "gate": "none"}
+    cmd = [
+        sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_next.py")), "status",
+        "--out", str(p["run"]), "--package", str(p["package"]),
+    ]
+    if vault:
+        cmd += ["--vault", str(vault)]
+    data, err = run_json(cmd)
+    return data or {"stage": "status_error", "detail": err, "gate": "error"}
+
+
+def progress_key(status: dict[str, Any]) -> str:
+    return json.dumps({k: v for k, v in status.items() if k not in ("instruction", "next_chat_prompt")},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def classify_gate(status: dict[str, Any], result: dict[str, Any]) -> str:
+    text = f"{result.get('summary', '')} {result.get('human_action', '')}"
+    if "费用" in text or "Reducto" in text or "页数超限" in text:
+        return "费用"
+    if "Token" in text or "Key" in text or "凭证" in text or "MINERU" in text or "REDUCTO" in text or "额度" in text:
+        return "凭证"
+    if "官网" in text or "抓取" in text:
+        return "官网"
+    if "授权" in text or "范围" in text or "确认" in text:
+        return "授权"
+    if result.get("status") == "failed":
+        return "失败"
+    if not text.strip() and status.get("gate") == "human_approval":
+        return "授权"
+    return "人工处理"
+
+
+# ---------- AI 适配器调用 ----------
+
+def resolve_agent(cfg: dict[str, Any]) -> list[str]:
+    cmd = list(cfg.get("agent_cmd") or DEFAULT_AGENT)
+    exe = shutil.which(cmd[0])
+    if not exe and not Path(cmd[0]).is_file() and not DRY_RUN:
+        raise SystemExit(f"找不到命令 {cmd[0]}。请先安装对应 CLI（如 npm install -g @openai/codex && codex login），或在 batch-config.json 修改 agent_cmd。")
+    return [exe or cmd[0]] + cmd[1:]
+
+
+def _parse_token_usage(log_text: str) -> tuple[int | None, int | None]:
+    # Best-effort parse across CLI stdout logs (e.g. "tokens used: 12345" or JSON usage)
+    m_in = re.search(r'"input_tokens"\s*:\s*(\d+)', log_text)
+    m_out = re.search(r'"output_tokens"\s*:\s*(\d+)', log_text)
+    if m_in or m_out:
+        return (int(m_in.group(1)) if m_in else 0, int(m_out.group(1)) if m_out else 0)
+    m_tot = re.search(r"(?i)tokens?\s*(?:used)?\s*[:=]\s*([\d,]+)", log_text)
+    if m_tot:
+        return int(m_tot.group(1).replace(",", "")), 0
+    return None, None
+
+
+def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, prompt: str) -> dict[str, Any]:
+    p = proj_paths(cfg, pid)
+    p["logs"].mkdir(parents=True, exist_ok=True)
+    p["base"].mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    schema = Path(cfg["work_root"]) / SCHEMA_FILE
+    if not schema.is_file():
+        schema.write_text(json.dumps(RESULT_SCHEMA, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    result_file = p["logs"] / f"{stamp}-{label}-result.json"
+    log_file = p["logs"] / f"{stamp}-{label}.log"
+    (p["logs"] / f"{stamp}-{label}-prompt.txt").write_text(prompt, encoding="utf-8")
+
+    agent_type = cfg.get("agent_type", "codex")
+    base_cmd = resolve_agent(cfg)
+    raw_dir = str(Path(row["原始资料"]).resolve()) if row.get("原始资料") else str(p["base"])
+    skills_dir = str(Path(cfg["skills_dir"]).resolve())
+    staged_root = str(Path(cfg["staged_vault_root"]).resolve())
+
+    if agent_type == "codex":
+        cmd = base_cmd + [
+            "-C", str(p["base"]),
+            "--add-dir", raw_dir,
+            "--add-dir", skills_dir,
+            "--add-dir", staged_root,
+            "--output-schema", str(schema),
+            "-o", str(result_file),
+            "-",
+        ]
+    else:
+        cmd = base_cmd
+
+    if DRY_RUN:
+        log(f"{pid} [{label}] 演示模式，不调用 AI。命令：{' '.join(cmd)}")
+        return {"status": "dry_run", "stage": "", "summary": "演示模式未执行", "human_action": ""}
+
+    env = dict(
+        os.environ,
+        PYTHONIOENCODING="utf-8",
+        PYTHONUTF8="1",
+        BATCH_KB_PROJECT_ID=pid,
+        BATCH_KB_COMPANY=row.get("公司名", ""),
+        BATCH_KB_PROJECT_BASE=str(p["base"]),
+        BATCH_KB_RAW_DIR=raw_dir,
+        BATCH_KB_SKILLS_DIR=skills_dir,
+        BATCH_KB_VAULT_ROOT=staged_root,
+        BATCH_KB_RESULT_FILE=str(result_file),
+        BATCH_KB_LABEL=label,
+    )
+    t0 = time.monotonic()
+    started = datetime.now().isoformat(timespec="seconds")
+    timeout = int(cfg.get("round_timeout_minutes", 180)) * 60
+    log(f"{pid} [{label}] 开始，日志：{log_file.name}")
+
+    popen_kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    timed_out = False
+    with log_file.open("w", encoding="utf-8", errors="replace") as fh:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=fh, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", cwd=str(p["base"]), env=env, **popen_kwargs,
+        )
+        try:
+            proc.communicate(prompt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill_tree(proc)
+
+    elapsed = round(time.monotonic() - t0, 1)
+    ended = datetime.now().isoformat(timespec="seconds")
+    log_text = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+    tok_in, tok_out = _parse_token_usage(log_text)
+
+    if timed_out:
+        res = {"status": "failed", "stage": "", "summary": f"本轮超过 {timeout // 60} 分钟被停止", "human_action": f"看日志 {log_file.name}"}
+    else:
+        try:
+            res = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            res = {"status": "failed", "stage": "", "summary": f"AI 没有给出结构化回报（退出码 {proc.returncode}）", "human_action": f"看日志 {log_file.name}"}
+
+    metric = {
+        "label": label,
+        "started_at": started,
+        "ended_at": ended,
+        "elapsed_seconds": elapsed,
+        "exit_code": -1 if timed_out else proc.returncode,
+        "status": res.get("status", ""),
+        "stage": res.get("stage", ""),
+        "tokens_in": tok_in,
+        "tokens_out": tok_out,
+    }
+    with p["metrics"].open("a", encoding="utf-8", newline="\n") as mfh:
+        mfh.write(json.dumps(metric, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------- 提示词 ----------
+
+def basics(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) -> str:
+    return (
+        f"- 项目ID：{row['项目ID']}\n"
+        f"- 公司名：{row['公司名']}\n"
+        f"- 官网：{row['官网'] or '无'}\n"
+        f"- 内容运营负责人：{row['负责人']}\n"
+        f"- 初筛包：{p['package']}\n"
+        f"- Obsidian 知识库统一根目录：{cfg['staged_vault_root']}\n"
+        f"- 运行目录（固定用这个，不要另建临时目录）：{p['run']}\n"
+        f"- 配置文件：{p['run'] / 'kb-config.json'}"
+    )
+
+
+def screen_prompt(row: dict[str, str], p: dict[str, Path], submitter: str) -> str:
+    scope = (
+        f"scope_confirmation: confirmed=true, confirmed_at={datetime.now():%Y-%m-%d}, "
+        f"declared_scope={row['原始资料']}, confirmation_source=batch-submission:{submitter or row['负责人'] or 'optimizer'}"
+    )
+    return (
+        f"使用 $prepare-seo-knowledge-materials 初筛 {row['原始资料']}。\n"
+        f"本次批量提交已自动记录范围确认：{scope}。\n"
+        f"整理包输出到 {p['package']}，工作文件放在 {p['working']}。\n"
+        f"不要修改源文件。完成后必须运行 verify_package.py 并确认输出 \"verified\": true，此时 status 回 done。\n"
+        + UNATTENDED
+    )
+
+
+def plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) -> str:
+    mode = row.get("模式") or "极速版"
+    mode_note = (
+        "本项目计划走【极速版】（apply-plan 时会加 --express）：全量提取画册/PPT 与捞回的 D 类，仅跳过阶段3看图核对；阶段4照常自动消化待办，只是不生成双网页。"
+        if mode == "极速版" else
+        "本项目计划走【极简版】（--fast）。" if mode == "极简版" else "本项目计划走【完整版】。"
+    )
+    return (
+        f"用 compile-enterprise-knowledge 对 {p['package']} 执行阶段 1 预检：\n"
+        f"五项基础信息由批量任务清单提供：\n{basics(cfg, row, p)}\n{mode_note}\n\n"
+        "请只做阶段 1：\n"
+        "1. 运行 kb_next.py plan；\n"
+        "2. 如 stage1-plan.json 中有 d_undecided，按 Skill 规则完成全量 D 类初判并写入 run/04_知识库构建/d-decisions.jsonl（供离线网页与后续建库使用），再运行 apply-plan --dry-run 核算 effective_pages；\n"
+        f"3. 把阶段 1 确认卡写到 {p['card']}；\n"
+        "4. 不要运行正式的 apply-plan，不要提取正文，不要上传云端，不要建库发布。\n"
+        "完成后 status 回 done，summary 写页数与建议。\n" + UNATTENDED
+    )
+
+
+def mode_flag_for(mode: str) -> str:
+    if mode == "极速版":
+        return " --express"
+    if mode == "极简版":
+        return " --fast"
+    return ""
+
+
+def build_prompt(
+    cfg: dict[str, Any],
+    row: dict[str, str],
+    p: dict[str, Path],
+    first: bool,
+    approver: str,
+    evidence: str,
+    mode: str,
+    fallback_mineru: bool,
+    d_file: Path | None,
+) -> str:
+    head = f"用 compile-enterprise-knowledge 继续推进这个项目：\n{basics(cfg, row, p)}\n\n"
+    if first:
+        flags = mode_flag_for(mode)
+        if fallback_mineru:
+            flags += " --fallback-mineru"
+        d_arg = f' --d-decisions "{d_file}"' if d_file and d_file.is_file() else ""
+        head += (
+            f"阶段 1 确认卡在 {p['card']}，批准人 {approver} 已确认开跑，原话如下（原样传给 --evidence）：\n"
+            f"\"\"\"\n{evidence}\n\"\"\"\n"
+            f"请先运行 kb_next.py apply-plan --out \"{p['run']}\" --config \"{p['run'] / 'kb-config.json'}\" "
+            f"--approved-by \"{approver}\" --evidence \"<上面的原话>\"{d_arg}{flags}，"
+            "然后按阶段推进并发布到上面的本地知识库根目录；第一次发布前运行 kb_project.py 时直接带 --confirm。\n"
+        )
+    else:
+        head += "先运行 kb_next.py status 从磁盘接上进度，再继续推进直到发布到上面的本地知识库根目录。\n"
+    return head + (
+        "目标是本地发布完成（kb_next.py status 显示 done）。如上下文接近上限，请在阶段边界停下并回 continue，脚本会自动续跑下一轮。\n"
+        + UNATTENDED
+    )
+
+
+# ---------- 批准文件兼容解析 ----------
+
+def parse_legacy_approval(path: Path) -> tuple[str, str, set[str]]:
+    if not path.is_file():
+        raise SystemExit(f"找不到批准文件 {path}。")
+    text = path.read_text(encoding="utf-8-sig")
+    if PLACEHOLDER in text:
+        raise SystemExit(f"{path.name} 里还有「{PLACEHOLDER}…】」没填，请填写后再运行。")
+    approver = next(
+        (line.split("：", 1)[-1].split(":", 1)[-1].strip() for line in text.splitlines() if line.strip().startswith("批准人")),
+        "",
+    )
+    marker = text.find("批准原话")
+    evidence = text[marker:].split("\n", 1)[1].strip() if marker >= 0 and "\n" in text[marker:] else ""
+    if not approver or not evidence:
+        raise SystemExit(f"{path.name} 需要写明「批准人：」和「批准原话：」。")
+    ids = {f"P-{m}" for m in PROJECT_ID.findall(evidence)}
+    for start, end in PROJECT_RANGE.findall(evidence):
+        ids.update(f"P-{n:03d}" if len(start) == 3 and len(end) == 3 else f"P-{n}" for n in range(int(start), int(end) + 1))
+    if not ids:
+        raise SystemExit(f"{path.name} 的批准原话里没有写项目编号（如 P-001 或 P-001~P-020）。")
+    return approver, evidence, ids
+
+
+# ---------- 子命令 ----------
+
+def selected_pids(tasks: dict[str, dict[str, str]], only: set[str]) -> list[str]:
+    return [pid for pid in sorted(tasks) if (not only or pid in only) and tasks[pid].get("跳过") != "是"]
+
+
+def stop_requested(cfg: dict[str, Any]) -> bool:
+    return (Path(cfg["work_root"]) / STOP_FILE).exists()
+
+
+def run_pool(pids: list[str], worker, workers: int) -> None:
+    if not pids:
+        log("没有需要处理的项目。")
+        return
+    log(f"本批待处理 {len(pids)} 个项目，并发 {workers}。")
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for future in [pool.submit(worker, pid) for pid in pids]:
+            future.result()
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    work = Path(args.work_root).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "projects").mkdir(exist_ok=True)
+    (work / "staged_vaults").mkdir(exist_ok=True)
+    (work / "reports").mkdir(exist_ok=True)
+    (work / "approvals").mkdir(exist_ok=True)
+
+    skills_dir = Path(args.skills_dir).resolve() if args.skills_dir else default_skills_dir()
+    profile_path = Path(args.storage_profile).resolve() if args.storage_profile else (work / STORAGE_PROFILE_NAME)
+    if not profile_path.is_file():
+        save_storage_profile(profile_path, load_storage_profile(None))
+
+    cfg_path = work / CONFIG_NAME
+    if not cfg_path.is_file():
+        cfg = {
+            "raw_root": str(Path(args.raw_root).resolve()) if args.raw_root else "",
+            "staged_vault_root": str(work / "staged_vaults"),
+            "storage_profile": str(profile_path),
+            "skills_dir": str(skills_dir),
+            "agent_type": "codex",
+            "agent_cmd": DEFAULT_AGENT,
+            "workers": 1,
+            "round_timeout_minutes": 180,
+            "max_rounds": 8,
+            "max_reducto_pages_per_batch": 500,
+            "max_reducto_pages_per_project": 200,
+        }
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    weights_path = work / WEIGHTS_NAME
+    if not weights_path.is_file():
+        weights_path.write_text(json.dumps(load_weights(None), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    legacy_build_tpl = work / "approvals" / BUILD_APPROVAL
+    if not legacy_build_tpl.is_file():
+        legacy_build_tpl.write_text(
+            "批准人：【请填写姓名】\n批准原话：\n同意，按推荐开跑：【请填写项目编号，如 P-001~P-020】。\n",
+            encoding="utf-8",
+        )
+
+    tasks = load_tasks(work)
+    added = 0
+    ignored: list[str] = []
+
+    if args.csv:
+        csv_in = Path(args.csv).resolve()
+        if not csv_in.is_file():
+            raise SystemExit(f"找不到导入清单 CSV：{csv_in}")
+        with csv_in.open(encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                pid = (row.get("项目ID") or row.get("project_id") or "").strip()
+                company = (row.get("公司名") or row.get("company") or "").strip()
+                raw_dir = (row.get("原始资料") or row.get("raw_dir") or "").strip()
+                if not pid or not raw_dir:
+                    continue
+                if pid not in tasks:
+                    tasks[pid] = {c: "" for c in COLUMNS} | {
+                        "项目ID": pid,
+                        "公司名": company or pid,
+                        "官网": (row.get("官网") or row.get("website") or "").strip(),
+                        "负责人": (row.get("负责人") or row.get("owner") or "").strip(),
+                        "原始资料": str(Path(raw_dir).resolve()) if Path(raw_dir).exists() else raw_dir,
+                        "模式": (row.get("模式") or row.get("mode") or "极速版").strip() or "极速版",
+                        "跳过": (row.get("跳过") or "否").strip() or "否",
+                        "状态": "待预估",
+                        "更新时间": now(),
+                    }
+                    added += 1
+    elif args.raw_root:
+        raw = Path(args.raw_root).resolve()
+        if not raw.is_dir():
+            raise SystemExit(f"原始资料根目录不存在：{raw}")
+        for folder in sorted(p for p in raw.iterdir() if p.is_dir()):
+            m = PROJECT_DIR.match(folder.name)
+            if not m:
+                ignored.append(folder.name)
+                continue
+            pid, company = m.group(1), m.group(2).strip()
+            if pid not in tasks:
+                tasks[pid] = {c: "" for c in COLUMNS} | {
+                    "项目ID": pid,
+                    "公司名": company,
+                    "原始资料": str(folder),
+                    "模式": "极速版",
+                    "跳过": "否",
+                    "状态": "待预估",
+                    "更新时间": now(),
+                }
+                added += 1
+    else:
+        raise SystemExit("init 需要指定 --raw-root 或 --csv。")
+
+    save_tasks(work, tasks)
+    print(f"已初始化工作区：{work}；新增 {added} 个项目，清单共 {len(tasks)} 个 -> {work / TASKS_NAME}")
+    if ignored:
+        print(f"已跳过非「P-001_公司名」格式的文件夹（如需纳入请用 --csv 导入）：{'、'.join(ignored[:15])}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    work = Path(args.work_root).resolve()
+    cfg = load_config(work)
+    ok = True
+
+    def check(cond: bool, good: str, bad: str) -> None:
+        nonlocal ok
+        ok &= cond
+        print(("  [好] " + good) if cond else ("  [缺] " + bad))
+
+    print("环境检查：")
+    check(sys.version_info >= (3, 10), f"Python {sys.version.split()[0]}", "需要 Python 3.10+")
+    agent = (cfg.get("agent_cmd") or DEFAULT_AGENT)[0]
+    check(bool(shutil.which(agent) or Path(agent).is_file()), f"找到 Agent CLI：{agent}", f"找不到 {agent}")
+    for skill in ("prepare-seo-knowledge-materials", "compile-enterprise-knowledge"):
+        check((Path(cfg["skills_dir"]) / skill / "SKILL.md").is_file(), f"Skill {skill}", f"{cfg['skills_dir']} 下缺少 {skill}")
+    disk = check_disk_space(work)
+    check(not disk["low_space"], f"本机可用空间 {disk['free_gb']} GB（充足）", f"本机可用空间仅 {disk['free_gb']} GB（建议预留 20 GB 以上）")
+    check(bool(os.environ.get("MINERU_API_TOKEN")), "MINERU_API_TOKEN 已配置", "未配置 MINERU_API_TOKEN")
+    print("  [提示] REDUCTO_API_KEY " + ("已配置" if os.environ.get("REDUCTO_API_KEY") else "未配置（确认页可勾选改用免费 MinerU）"))
+    tasks = load_tasks(work)
+    missing = [pid for pid, r in tasks.items() if r["跳过"] != "是" and not (r["负责人"] and r["公司名"])]
+    check(not missing, f"任务清单 {len(tasks)} 个项目必填项齐全", f"缺公司名或负责人：{'、'.join(missing[:20])}")
+    tool = skill_script(cfg, "compile-enterprise-knowledge", "check_tools.py")
+    if tool.is_file():
+        subprocess.run([sys.executable, str(tool)], env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+    print("结论：" + ("可以开跑。" if ok else "请先补齐上述 [缺] 项。"))
+    return 0 if ok else 1
+
+
+def cmd_estimate(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
+    work = Path(cfg["work_root"])
+    weights = load_weights(work / WEIGHTS_NAME)
+    skills_dir = Path(cfg["skills_dir"])
+    pids = selected_pids(tasks, args.only)
+    results = [
+        estimate_project(
+            pid, tasks[pid]["公司名"], Path(tasks[pid]["原始资料"]),
+            website=tasks[pid]["官网"], mode=tasks[pid]["模式"],
+            skills_dir=skills_dir, weights=weights,
+        )
+        for pid in pids
+    ]
+    total_peak = int(sum(r.get("peak_disk_gb", 0) for r in results) * (1024 ** 3))
+    disk = check_disk_space(work, total_peak)
+    md_path, csv_path, json_path = render_estimate_reports(work, results, disk, weights)
+    for r in results:
+        pid = r["project_id"]
+        if not r.get("exists"):
+            update_task(work, tasks, pid, 状态="需人处理", 问题类别="失败", 需人处理=r.get("error", ""))
+        elif tasks[pid]["状态"] in {"", "待预估"}:
+            update_task(work, tasks, pid, 状态="待初筛", 最近说明=f"{r['tier']}，预计{r['selected_minutes'][0]}-{r['selected_minutes'][1]}分")
+    print(f"已生成预估总表：\n  - {md_path}\n  - {csv_path}\n  - {json_path}")
+    return 0
+
+
+def _collect_stage1_summary(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pids: list[str]) -> list[dict[str, Any]]:
+    work = Path(cfg["work_root"])
+    rows_for_html: list[dict[str, Any]] = []
+    md_rows: list[dict[str, Any]] = []
+    est_path = work / "reports" / "01_建库预估总表.json"
+    est_by_pid = {}
+    if est_path.is_file():
+        try:
+            est_by_pid = {p["project_id"]: p for p in json.loads(est_path.read_text(encoding="utf-8")).get("projects", [])}
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    for pid in pids:
+        p = proj_paths(cfg, pid)
+        plan_file = p["run"] / BUILD_DIR / "stage1-plan.json"
+        if not plan_file.is_file() or not p["card"].is_file():
+            continue
+        plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
+        plan_digest = sha256_file(plan_file)
+        s = plan_data.get("summary", {})
+        d_file = p["run"] / BUILD_DIR / "d-decisions.jsonl"
+        existing_d: dict[str, dict[str, str]] = {}
+        if d_file.is_file():
+            for ln in d_file.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    rec = json.loads(ln)
+                    if rec.get("item_id"):
+                        existing_d[rec["item_id"]] = rec
+        d_groups = group_d_items(plan_data.get("d_undecided", []), existing_d)
+        est = est_by_pid.get(pid, {})
+        est_time = (f"{est['selected_minutes'][0]}–{est['selected_minutes'][1]} 分钟"
+                    if est.get("selected_minutes") else "-")
+        md_rows.append({
+            "项目ID": pid,
+            "公司名": tasks[pid]["公司名"],
+            "模式": tasks[pid]["模式"],
+            "MinerU页": s.get("mineru_pages", 0),
+            "Reducto页": s.get("reducto_pages", 0),
+            "页数待定": (s.get("mineru_unknown_pages") or 0) + (s.get("reducto_unknown_pages") or 0),
+            "D类组数": len(d_groups),
+            "预计用时": est_time,
+            "计划指纹": plan_digest[:12],
+            "确认卡": str(p["card"]),
+        })
+        rows_for_html.append({
+            "project_id": pid,
+            "company": tasks[pid]["公司名"],
+            "mode": tasks[pid]["模式"],
+            "fallback_mineru": False,
+            "mineru_pages": s.get("mineru_pages", 0),
+            "reducto_pages": s.get("reducto_pages", 0),
+            "plan_digest": plan_digest,
+            "estimate_time": est_time,
+            "d_groups": d_groups,
+        })
+
+    if md_rows:
+        reports = work / "reports"
+        reports.mkdir(parents=True, exist_ok=True)
+        with (reports / SUMMARY_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(md_rows[0]))
+            w.writeheader()
+            w.writerows(md_rows)
+        tot_m = sum(r["MinerU页"] for r in md_rows)
+        tot_r = sum(r["Reducto页"] for r in md_rows)
+        lines = [
+            f"# 阶段 1 汇总确认总表（{now()}）", "",
+            f"- 共 **{len(md_rows)}** 个项目完成预检：MinerU 合计 **{tot_m}** 页，Reducto 合计 **{tot_r}** 页。",
+            f"- 已生成离线勾选网页：`{reports / CONFIRM_HTML}`（双击打开勾选后导出 `batch-approval.json` 再跑 `build`）。", "",
+            "| " + " | ".join(md_rows[0]) + " |",
+            "|" + " --- |" * len(md_rows[0]),
+        ]
+        for r in md_rows:
+            lines.append("| " + " | ".join(str(r[k]).replace("|", "/") for k in md_rows[0]) + " |")
+        (reports / SUMMARY_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        total_d_groups = sum(len(p["d_groups"]) for p in rows_for_html)
+        if getattr(cfg, "__getitem__", None) is not None and (len(rows_for_html) >= 1 or total_d_groups > 0):
+            caps = {
+                "max_reducto_pages_per_batch": int(cfg.get("max_reducto_pages_per_batch", 500)),
+                "max_reducto_pages_per_project": int(cfg.get("max_reducto_pages_per_project", 200)),
+            }
+            build_batch_confirm_html(rows_for_html, work / "reports" / CONFIRM_HTML, caps)
+    return rows_for_html
+
+
+def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, submitter: str, do_plan: bool) -> None:
+    work = Path(cfg["work_root"])
+    if stop_requested(cfg):
+        return
+    row, p = tasks[pid], proj_paths(cfg, pid)
+    if not Path(row["原始资料"]).is_dir():
+        update_task(work, tasks, pid, 状态="需人处理", 问题类别="失败", 最近说明="原始资料目录不存在", 需人处理=f"检查路径 {row['原始资料']}")
+        return
+
+    if not package_ok(cfg, pid):
+        update_task(work, tasks, pid, 状态="初筛中")
+        res = run_agent(cfg, pid, row, "screen", screen_prompt(row, p, submitter))
+        if DRY_RUN:
+            return
+        if not package_ok(cfg, pid, use_cache=False):
+            gate = classify_gate({"gate": "none"}, res)
+            st = "需人处理" if res["status"] == "need_human" else "失败"
+            update_task(work, tasks, pid, 状态=st, 问题类别=gate, 最近说明=res["summary"], 需人处理=res["human_action"])
+            return
+        update_task(work, tasks, pid, 状态="初筛完成", 问题类别="", 需人处理="", 最近说明=res["summary"])
+
+    if not do_plan:
+        return
+    st = kb_stage(cfg, pid)
+    if st["stage"] not in ("not_started", "stage1_plan"):
+        return
+    if p["card"].is_file() and (p["run"] / BUILD_DIR / "stage1-plan.json").is_file():
+        update_task(work, tasks, pid, 状态="待审阶段1", 阶段=STAGE_CN.get(st["stage"], st["stage"]))
+        return
+    if not row.get("负责人"):
+        update_task(work, tasks, pid, 状态="需人处理", 问题类别="授权", 需人处理="任务清单缺少负责人，无法进入阶段 1")
+        return
+
+    res = run_agent(cfg, pid, row, "plan", plan_prompt(cfg, row, p))
+    if DRY_RUN:
+        return
+    ready = p["card"].is_file() and (p["run"] / BUILD_DIR / "stage1-plan.json").is_file()
+    cur_stage = kb_stage(cfg, pid)["stage"]
+    if ready:
+        update_task(work, tasks, pid, 状态="待审阶段1", 阶段=STAGE_CN.get(cur_stage, cur_stage),
+                    问题类别="", 需人处理="", 最近说明=res["summary"])
+    else:
+        gate = classify_gate({"gate": "human_approval"}, res)
+        update_task(work, tasks, pid, 状态="需人处理" if res["status"] == "need_human" else "失败",
+                    阶段=STAGE_CN.get(cur_stage, cur_stage), 问题类别=gate,
+                    最近说明=res["summary"], 需人处理=res["human_action"])
+
+
+def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]], *, do_plan: bool = True) -> int:
+    pids = selected_pids(tasks, args.only)
+    submitter = getattr(args, "submitted_by", "") or "optimizer"
+    workers = args.workers or int(cfg.get("workers", 1))
+    run_pool(pids, lambda pid: _prep_one(cfg, tasks, pid, submitter, do_plan), workers)
+    if do_plan and not DRY_RUN:
+        _collect_stage1_summary(cfg, tasks, pids)
+    return 0
+
+
+def _resolve_build_approvals(work: Path, cfg: dict[str, Any], tasks: dict[str, dict[str, str]], args: argparse.Namespace) -> dict[str, dict[str, Any]]:
+    """Return {pid: {approved_by, evidence, mode, fallback_mineru, plan_digest, d_decisions}}."""
+    if getattr(args, "approval", ""):
+        data = load_batch_approval(Path(args.approval).resolve())
+        resolved: dict[str, dict[str, Any]] = {}
+        for pid, spec in data["projects"].items():
+            resolved[pid] = {
+                "approved_by": data["approved_by"],
+                "evidence": data["evidence"],
+                "mode": spec.get("mode") or tasks.get(pid, {}).get("模式") or "极速版",
+                "fallback_mineru": bool(spec.get("fallback_mineru")),
+                "plan_digest": spec.get("plan_digest") or "",
+                "d_decisions": spec.get("d_decisions") or [],
+            }
+        return resolved
+
+    legacy = work / "approvals" / BUILD_APPROVAL
+    if not legacy.is_file() and (work / BUILD_APPROVAL).is_file():
+        legacy = work / BUILD_APPROVAL
+    approver, evidence, ids = parse_legacy_approval(legacy)
+    return {
+        pid: {
+            "approved_by": approver,
+            "evidence": evidence,
+            "mode": tasks.get(pid, {}).get("模式") or "极速版",
+            "fallback_mineru": False,
+            "plan_digest": "",
+            "d_decisions": [],
+        }
+        for pid in sorted(ids)
+    }
+
+
+def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
+    work = Path(cfg["work_root"])
+    approvals = _resolve_build_approvals(work, cfg, tasks, args)
+    pids = [pid for pid in selected_pids(tasks, args.only) if pid in approvals and proj_paths(cfg, pid)["card"].is_file()]
+    max_rounds = int(cfg.get("max_rounds", 8))
+    proj_cap = int(cfg.get("max_reducto_pages_per_project", 200))
+    batch_cap = int(cfg.get("max_reducto_pages_per_batch", 500))
+
+    # Enforce plan_digest binding & Reducto cost fuse BEFORE spawning workers
+    reducto_running_total = 0
+    runnable: list[str] = []
+    for pid in pids:
+        p = proj_paths(cfg, pid)
+        plan_file = p["run"] / BUILD_DIR / "stage1-plan.json"
+        if not plan_file.is_file():
+            update_task(work, tasks, pid, 状态="待审阶段1", 问题类别="计划缺失", 需人处理="缺少 stage1-plan.json，请先跑 prep")
+            continue
+        actual_digest = sha256_file(plan_file)
+        expected_digest = approvals[pid]["plan_digest"]
+        if expected_digest and actual_digest != expected_digest:
+            update_task(work, tasks, pid, 状态="待审阶段1", 问题类别="计划已变更",
+                        需人处理="stage1-plan.json 摘要已变化，请重新查看汇总表并导出确认")
+            continue
+        plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
+        red_pages = int(plan_data.get("summary", {}).get("reducto_pages") or 0)
+        if not approvals[pid]["fallback_mineru"] and red_pages > 0:
+            if red_pages > proj_cap or (reducto_running_total + red_pages > batch_cap):
+                update_task(
+                    work, tasks, pid,
+                    状态="需人处理",
+                    问题类别="费用",
+                    需人处理=f"Reducto 页数（{red_pages} 页，累计 {reducto_running_total + red_pages}）超出上限（单库 {proj_cap}/批 {batch_cap}），请改用 MinerU 或调高上限",
+                )
+                continue
+            reducto_running_total += red_pages
+        runnable.append(pid)
+
+    def worker(pid: str) -> None:
+        row, p, spec = tasks[pid], proj_paths(cfg, pid), approvals[pid]
+        d_file: Path | None = None
+        if spec["d_decisions"]:
+            d_file = p["run"] / BUILD_DIR / "d-decisions-approved.jsonl"
+            d_file.parent.mkdir(parents=True, exist_ok=True)
+            d_file.write_text(
+                "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in spec["d_decisions"]),
+                encoding="utf-8",
+            )
+        elif (p["run"] / BUILD_DIR / "d-decisions.jsonl").is_file():
+            d_file = p["run"] / BUILD_DIR / "d-decisions.jsonl"
+
+        stalled = 0
+        for round_no in range(1, max_rounds + 1):
+            if stop_requested(cfg):
+                log(f"{pid} 收到 STOP 文件，停在当前磁盘进度。")
+                return
+            before = kb_stage(cfg, pid)
+            if before["stage"] == "done":
+                update_task(work, tasks, pid, 状态="已建库(本地)", 阶段="已建库(本地)", 问题类别="", 需人处理="")
+                return
+            first = before["stage"] in ("stage1_plan", "not_started")
+            update_task(work, tasks, pid, 状态="建库中", 阶段=STAGE_CN.get(before["stage"], before["stage"]))
+            res = run_agent(
+                cfg, pid, row, f"build{round_no}",
+                build_prompt(cfg, row, p, first, spec["approved_by"], spec["evidence"],
+                             spec["mode"], spec["fallback_mineru"], d_file),
+            )
+            if DRY_RUN:
+                return
+            after = kb_stage(cfg, pid)
+            update_task(work, tasks, pid, 阶段=STAGE_CN.get(after["stage"], after["stage"]),
+                        最近说明=res["summary"], 需人处理=res["human_action"])
+            if after["stage"] == "done":
+                update_task(work, tasks, pid, 状态="已建库(本地)", 问题类别="", 需人处理="")
+                log(f"{pid} 本地建库完成。")
+                return
+            if res["status"] in ("need_human", "failed"):
+                gate = classify_gate(after, res)
+                update_task(work, tasks, pid, 状态="需人处理" if res["status"] == "need_human" else "失败", 问题类别=gate)
+                return
+            stalled = stalled + 1 if progress_key(after) == progress_key(before) else 0
+            if stalled >= 2:
+                update_task(work, tasks, pid, 状态="需人处理", 问题类别="停滞",
+                            需人处理="连续两轮无进展，请看 logs 最近两轮日志")
+                return
+        update_task(work, tasks, pid, 状态="需人处理", 问题类别="超轮次",
+                    需人处理=f"跑满 {max_rounds} 轮仍未完成，重跑 build 可续上")
+
+    run_pool(runnable, worker, args.workers or int(cfg.get("workers", 1)))
+    return 0
+
+
+def _read_metrics(metrics_path: Path) -> tuple[float, int]:
+    if not metrics_path.is_file():
+        return 0.0, 0
+    sec = 0.0
+    toks = 0
+    for ln in metrics_path.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+            sec += float(rec.get("elapsed_seconds") or 0)
+            toks += int(rec.get("tokens_in") or 0) + int(rec.get("tokens_out") or 0)
+        except (ValueError, TypeError):
+            pass
+    return round(sec / 60.0, 1), toks
+
+
+def _check_vault_links(cfg: dict[str, Any], vault: Path) -> tuple[int, int]:
+    cmd = [sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_relink.py")), "--vault", str(vault), "--check"]
+    data, _ = run_json(cmd)
+    if not data:
+        return -1, -1
+    return int(data.get("broken", 0)), int(data.get("wiki_broken", 0))
+
+
+def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
+    work = Path(cfg["work_root"])
+    reports = work / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    sel_rows: list[dict[str, str]] = []
+
+    for pid in selected_pids(tasks, args.only):
+        row, p = tasks[pid], proj_paths(cfg, pid)
+        vault = staged_vault_of(cfg, pid)
+        st = kb_stage(cfg, pid)
+        mins, toks = _read_metrics(p["metrics"])
+        verify_file = p["run"] / BUILD_DIR / "校验结果.json"
+        verified = False
+        if verify_file.is_file():
+            try:
+                verified = bool(json.loads(verify_file.read_text(encoding="utf-8")).get("verified"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        elif vault and (vault / RECEIPT_REL).is_file():
+            verified = True
+
+        broken, wiki_broken = _check_vault_links(cfg, vault) if vault else (-1, -1)
+        v_cfg_path = (vault / "05_数据与审核/70_构建状态/kb-config.json") if vault else (p["run"] / BUILD_DIR / "kb-config.json")
+        v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
+        build_mode = "极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版")
+
+        gov_sum_path = p["run"] / BUILD_DIR / "governance-summary.json"
+        gov = json.loads(gov_sum_path.read_text(encoding="utf-8")) if gov_sum_path.is_file() else {}
+        released = row["状态"] == "已发布共享"
+
+        if st.get("stage") == "done" and verified and broken == 0 and wiki_broken == 0:
+            readiness = "🟢 完整版达标" if build_mode == "完整版" else f"🟡 {build_mode}达标(可先发布)"
+        else:
+            readiness = "🔴 未达标"
+
+        rows.append({
+            "项目ID": pid,
+            "公司名": row["公司名"],
+            "状态": row["状态"],
+            "阶段": STAGE_CN.get(st.get("stage", ""), st.get("stage", "")),
+            "模式": build_mode,
+            "发布就绪度": readiness,
+            "校验通过": "是" if verified else "否",
+            "断链(原件/Wiki)": f"{broken}/{wiki_broken}" if broken >= 0 else "-",
+            "待办(CUS/MAT/ANM)": f"{gov.get('CUS', 0)}/{gov.get('MAT', 0)}/{gov.get('ANM', 0)}",
+            "累计分钟": mins,
+            "实测Token": toks or "-",
+            "问题类别": row.get("问题类别", ""),
+            "说明": row.get("需人处理") or row.get("最近说明") or "",
+        })
+        sel_rows.append({
+            "项目ID": pid,
+            "公司名": row["公司名"],
+            "发布就绪度": readiness,
+            "当前状态": "已发布共享" if released else row["状态"],
+            "发布": "是" if released else "",
+        })
+
+    if rows:
+        with (reports / REPORT_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        with (reports / PUBLISH_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(sel_rows[0]))
+            w.writeheader()
+            w.writerows(sel_rows)
+
+    lines = [
+        f"# 批量建库报告（{now()}）", "",
+        f"- 项目总数：**{len(rows)}**；达标可发布：**{sum(1 for r in rows if not r['发布就绪度'].startswith('🔴'))}**；"
+        f"未达标/需处理：**{sum(1 for r in rows if r['发布就绪度'].startswith('🔴'))}**",
+        f"- 累计记录耗时：**{round(sum(r['累计分钟'] for r in rows), 1)}** 分钟。", "",
+        "如需发布到共享目录：在 `publish-selection.csv` 的「发布」列填 `是`，或直接运行 `release --projects P-001,P-002`。", "",
+    ]
+    if rows:
+        lines += ["| " + " | ".join(rows[0]) + " |", "|" + " --- |" * len(rows[0])]
+        lines += ["| " + " | ".join(str(r[k]).replace("|", "/") for k in rows[0]) + " |" for r in rows]
+    (reports / REPORT_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (reports / REPORT_JSON).write_text(json.dumps({"generated_at": now(), "projects": rows}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"已生成批量建库报告：{reports / REPORT_MD}\n发布选择表：{reports / PUBLISH_CSV}")
+    return 0
+
+
+def _copy_package_without_hardlinks(src_pkg: Path, dst_pkg: Path) -> None:
+    """Copy preparation package while skipping 审计记录/按知识库名字 (recreated by kb_relink)."""
+    skip_rel = Path("审计记录") / "按知识库名字"
+    for root, dirnames, filenames in os.walk(long_path(src_pkg)):
+        root_p = Path(root.removeprefix("\\\\?\\"))
+        rel = root_p.relative_to(src_pkg) if root_p != src_pkg else Path(".")
+        if rel == Path("审计记录"):
+            dirnames[:] = [d for d in dirnames if d != "按知识库名字"]
+        elif rel == skip_rel:
+            dirnames[:] = []
+            continue
+        target_dir = dst_pkg / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            s_file = root_p / fname
+            d_file = target_dir / fname
+            if not d_file.is_file() or d_file.stat().st_size != s_file.stat().st_size or sha256_file(s_file) != sha256_file(d_file):
+                shutil.copy2(long_path(s_file), long_path(d_file))
+
+
+def _acquire_vault_lock(cfg: dict[str, Any], vault: Path, what: str) -> bool:
+    scripts_dir = Path(cfg["skills_dir"]) / "compile-enterprise-knowledge" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from kb_common import vault_lock  # type: ignore
+    return bool(vault_lock(vault, what))
+
+
+def cmd_release(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
+    work = Path(cfg["work_root"])
+    profile_path = Path(args.storage_profile).resolve() if getattr(args, "storage_profile", "") else Path(cfg["storage_profile"])
+    profile: StorageProfile = load_storage_profile(profile_path)
+    if not profile.shared_vault_root or not profile.shared_package_root:
+        raise SystemExit(f"请先在 {profile_path} 填写 shared_vault_root 和 shared_package_root。")
+
+    chosen_pids = set(args.only)
+    if getattr(args, "from_selection", False) or not chosen_pids:
+        sel_csv = work / "reports" / PUBLISH_CSV
+        if sel_csv.is_file() and not chosen_pids:
+            with sel_csv.open(encoding="utf-8-sig", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    if (row.get("发布") or "").strip() == "是" and row.get("项目ID"):
+                        chosen_pids.add(row["项目ID"].strip())
+    if not chosen_pids:
+        raise SystemExit("请用 --projects P-001,P-002 指定要发布的项目，或在 publish-selection.csv 的「发布」列填「是」。")
+
+    shared_vault_root = Path(profile.shared_vault_root)
+    shared_pkg_root = Path(profile.shared_package_root)
+    released: list[dict[str, Any]] = []
+
+    for pid in sorted(chosen_pids):
+        if pid not in tasks:
+            raise SystemExit(f"任务清单里找不到项目 {pid}")
+        row, p = tasks[pid], proj_paths(cfg, pid)
+        vault = staged_vault_of(cfg, pid)
+        if not vault:
+            raise SystemExit(f"{pid} 尚未生成本地知识库，无法发布。")
+        st = kb_stage(cfg, pid)
+        if st.get("stage") != "done":
+            raise SystemExit(f"{pid} 当前阶段为 {st.get('stage')}（未达到 done），拒绝发布。")
+        verify_file = p["run"] / BUILD_DIR / "校验结果.json"
+        if verify_file.is_file() and not json.loads(verify_file.read_text(encoding="utf-8")).get("verified"):
+            raise SystemExit(f"{pid} 的校验结果.json 未通过 verified，拒绝发布。")
+        broken, wiki_broken = _check_vault_links(cfg, vault)
+        if broken != 0 or wiki_broken != 0:
+            raise SystemExit(f"{pid} 本地库仍有断链（原件 {broken} / Wiki {wiki_broken}），请修复后再发布。")
+
+        target_vault = shared_vault_root / vault.name
+        target_pkg = shared_pkg_root / f"{pid}_{safe_folder_name(row['公司名'])}_初筛包"
+        canonical_pkg = to_canonical_path(target_pkg, profile)
+        local_receipt = json.loads((vault / RECEIPT_REL).read_text(encoding="utf-8")) if (vault / RECEIPT_REL).is_file() else {}
+        local_build_id = local_receipt.get("build_id") or ""
+        local_pub_at = local_receipt.get("published_at") or ""
+
+        if DRY_RUN:
+            print(f"[DRY-RUN] {pid}: 初筛包 {p['package']} -> {target_pkg} (链接规范化: {canonical_pkg})；知识库 -> {target_vault}")
+            continue
+
+        target_vault.parent.mkdir(parents=True, exist_ok=True)
+        target_pkg.parent.mkdir(parents=True, exist_ok=True)
+
+        existing_receipt = target_vault / RELEASE_RECEIPT_REL
+        old_kb_receipt = target_vault / RECEIPT_REL
+        is_existing = target_vault.is_dir() and (old_kb_receipt.is_file() or existing_receipt.is_file())
+        if is_existing:
+            if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
+                raise SystemExit(f"无法获取共享库写锁：{target_vault}")
+            shared_rec = json.loads(old_kb_receipt.read_text(encoding="utf-8")) if old_kb_receipt.is_file() else {}
+            shared_pub = shared_rec.get("published_at") or ""
+            if shared_pub and local_pub_at and shared_pub > local_pub_at and not getattr(args, "force_merge", False):
+                raise SystemExit(f"{pid} 共享目录版本（{shared_pub}）比本地版本（{local_pub_at}）更新，拒绝覆盖；确认要合并请加 --force-merge。")
+            if not (p["run"] / BUILD_DIR).is_dir():
+                raise SystemExit(f"{pid} 共享目录已存在旧库且本机 run 目录已删，为防覆盖人工台账，请带 --vault <共享库> 重建后再发布。")
+            _copy_package_without_hardlinks(p["package"], target_pkg)
+            pub_cmd = [
+                sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "publish_vault.py")),
+                "--out", str(p["run"]), "--vault", str(target_vault),
+            ]
+            pub_proc = subprocess.run(pub_cmd, capture_output=True, text=True, encoding="utf-8",
+                                      env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+            if pub_proc.returncode != 0:
+                raise SystemExit(f"{pid} 合并发布到已有共享库失败：{pub_proc.stderr or pub_proc.stdout}")
+        else:
+            tmp_vault = shared_vault_root / f".tmp_{pid}_{os.getpid()}"
+            if tmp_vault.exists():
+                shutil.rmtree(long_path(tmp_vault))
+            shutil.copytree(long_path(vault), long_path(tmp_vault))
+            shutil.move(str(tmp_vault), str(target_vault))
+            if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
+                raise SystemExit(f"无法获取共享库写锁：{target_vault}")
+            _copy_package_without_hardlinks(p["package"], target_pkg)
+
+        # Relink vault file:// links to shared package (preferring canonical UNC when reachable locally, else relink local then rewrite UNC if needed)
+        relink_pkg_arg = canonical_pkg if Path(canonical_pkg).is_dir() else str(target_pkg)
+        relink_cmd = [
+            sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_relink.py")),
+            "--vault", str(target_vault), "--package", relink_pkg_arg,
+        ]
+        rel_proc = subprocess.run(relink_cmd, capture_output=True, text=True, encoding="utf-8",
+                                  env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+        if rel_proc.returncode != 0:
+            raise SystemExit(f"{pid} 共享库链接修复失败：{rel_proc.stderr or rel_proc.stdout}")
+
+        sb, sw = _check_vault_links(cfg, target_vault)
+        if sb != 0 or sw != 0:
+            raise SystemExit(f"{pid} 发布到共享目录后仍检测到断链（原件 {sb} / Wiki {sw}），请排查后重试。")
+
+        # If mapped drive was used during relink while canonical UNC differs (e.g. K: -> \\fileserver\kb-share),
+        # normalize file:// URI prefix so every teammate can open originals regardless of drive letter.
+        if canonical_pkg != relink_pkg_arg:
+            scripts_dir = Path(cfg["skills_dir"]) / "compile-enterprise-knowledge" / "scripts"
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            from kb_relink import pair_packages, relink_pages, record_place, keep_receipt  # type: ignore
+            pairs = {str(target_pkg): Path(canonical_pkg)}
+            changed = relink_pages(target_vault, pairs, False)
+            record_place(target_vault, pairs, False)
+            keep_receipt(target_vault, changed, False)
+
+        v_cfg_path = target_vault / "05_数据与审核/70_构建状态/kb-config.json"
+        v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
+        build_mode = "极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版")
+
+        rec = {
+            "schema": "release-receipt.v1",
+            "project_id": pid,
+            "company": row["公司名"],
+            "owner": row["负责人"],
+            "released_at": datetime.now().isoformat(timespec="seconds"),
+            "released_by_host": os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else "windows",
+            "build_id": local_build_id,
+            "build_mode": build_mode,
+            "shared_vault": str(target_vault),
+            "shared_package": str(target_pkg),
+            "canonical_package": canonical_pkg,
+            "broken_links": sb,
+            "wiki_broken": sw,
+        }
+        r_path = target_vault / RELEASE_RECEIPT_REL
+        r_path.parent.mkdir(parents=True, exist_ok=True)
+        r_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        reg_dir = profile.resolved_registry_dir()
+        if reg_dir:
+            reg_dir.mkdir(parents=True, exist_ok=True)
+            with (reg_dir / "releases.jsonl").open("a", encoding="utf-8", newline="\n") as rfh:
+                rfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with (work / "reports" / RELEASE_LOG).open("a", encoding="utf-8", newline="\n") as lfh:
+            lfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        update_task(work, tasks, pid, 状态="已发布共享", 阶段="已发布共享", 问题类别="", 需人处理="",
+                    最近说明=f"已发布至 {target_vault}")
+        released.append(rec)
+        log(f"{pid} 已安全发布到共享目录：{target_vault}")
+
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
+    pids = selected_pids(tasks, args.only)
+    freed = 0
+    for pid in pids:
+        if tasks[pid]["状态"] != "已发布共享":
+            continue
+        p = proj_paths(cfg, pid)
+        for folder in (p["run"], p["working"]):
+            if folder.is_dir():
+                size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+                if DRY_RUN:
+                    print(f"[DRY-RUN] 将清理 {folder}（约 {round(size / (1024**2), 1)} MB）")
+                else:
+                    shutil.rmtree(long_path(folder))
+                    freed += size
+    print(f"清理完成，释放本机空间约 {round(freed / (1024 ** 2), 1)} MB。")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
+    work = Path(cfg["work_root"])
+    for pid in sorted(tasks):
+        if args.only and pid not in args.only:
+            continue
+        row = tasks[pid]
+        if row["状态"] == "已发布共享":
+            continue
+        st = kb_stage(cfg, pid)["stage"]
+        if st == "done":
+            state = "已建库(本地)"
+        elif st == "not_started":
+            state = row["状态"] if row["状态"] in ("需人处理", "失败", "待预估") else ("初筛完成" if package_ok(cfg, pid) else "待初筛")
+        elif st == "stage1_plan":
+            state = "待审阶段1" if proj_paths(cfg, pid)["card"].is_file() else row["状态"]
+        else:
+            state = row["状态"] if row["状态"] in ("需人处理", "失败") else "建库中"
+        row.update(状态=state, 阶段=STAGE_CN.get(st, st))
+    save_tasks(work, tasks)
+    counts: dict[str, int] = {}
+    for row in tasks.values():
+        key = "跳过" if row["跳过"] == "是" else row["状态"] or "未知"
+        counts[key] = counts.get(key, 0) + 1
+    print("总览：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    for pid, row in sorted(tasks.items()):
+        if row["状态"] in ("需人处理", "失败"):
+            cat = f"[{row['问题类别']}] " if row.get("问题类别") else ""
+            print(f"  {pid} {row['公司名']}（{row['状态']}，{row['阶段']}）：{cat}{row['需人处理'] or row['最近说明']}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    global DRY_RUN
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(description="面向优化师的批量建库调度工具")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="初始化工作区并导入项目清单")
+    p_init.add_argument("--work-root", required=True)
+    p_init.add_argument("--raw-root", default="")
+    p_init.add_argument("--csv", default="", help="可选：按 CSV 导入任意命名的项目目录")
+    p_init.add_argument("--skills-dir", default="")
+    p_init.add_argument("--storage-profile", default="")
+
+    for name, text in (
+        ("doctor", "检查本机环境与空间"),
+        ("estimate", "开跑前单表预估"),
+        ("prep", "一键串联：初筛 + 校验 + 阶段1预检与勾选页"),
+        ("screen", "仅跑批量初筛"),
+        ("plan", "仅跑阶段1预检"),
+        ("build", "批量建库到本地待发布库"),
+        ("report", "生成批量建库报告与发布选择表"),
+        ("release", "发布已选达标库到共享目录"),
+        ("ship", "release 别名"),
+        ("cleanup", "清理已发布项目的临时 run/_working 目录"),
+        ("status", "刷新并查看进度总览"),
+    ):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--work-root", required=True)
+        p.add_argument("--projects", default="", help="只处理指定项目，如 P-001,P-002")
+        p.add_argument("--workers", type=int, default=0, help="并发数（默认 1）")
+        p.add_argument("--dry-run", action="store_true", help="演示/预览，不真正改动或调 AI")
+        if name in {"prep", "screen"}:
+            p.add_argument("--submitted-by", default="", help="提交人姓名（自动写入资料范围确认记录）")
+        if name == "build":
+            p.add_argument("--approval", default="", help="离线网页导出的 batch-approval.json 路径")
+        if name in {"release", "ship"}:
+            p.add_argument("--storage-profile", default="", help="存储配置文件路径（默认读取工作区 storage-profile.json）")
+            p.add_argument("--from-selection", action="store_true", help="从 publish-selection.csv 读取「发布=是」的项目")
+            p.add_argument("--force-merge", action="store_true", help="强制合并更新已有共享库")
+
+    args = parser.parse_args(argv)
+    if args.command == "init":
+        return cmd_init(args)
+    if args.command == "doctor":
+        return cmd_doctor(args)
+
+    DRY_RUN = bool(getattr(args, "dry_run", False))
+    args.only = {x.strip() for x in re.split(r"[,，;；]+", getattr(args, "projects", "")) if x.strip()}
+    work = Path(args.work_root).resolve()
+    cfg = load_config(work)
+    tasks = load_tasks(work)
+
+    if args.command == "status":
+        return cmd_status(args, cfg, tasks)
+    if args.command == "estimate":
+        return cmd_estimate(args, cfg, tasks)
+    if args.command == "report":
+        return cmd_report(args, cfg, tasks)
+
+    with BatchLock(work, args.command):
+        if args.command == "prep":
+            return cmd_prep(args, cfg, tasks, do_plan=True)
+        if args.command == "screen":
+            return cmd_prep(args, cfg, tasks, do_plan=False)
+        if args.command == "plan":
+            return cmd_prep(args, cfg, tasks, do_plan=True)
+        if args.command == "build":
+            return cmd_build(args, cfg, tasks)
+        if args.command in {"release", "ship"}:
+            return cmd_release(args, cfg, tasks)
+        if args.command == "cleanup":
+            return cmd_cleanup(args, cfg, tasks)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

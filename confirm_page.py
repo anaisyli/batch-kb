@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Group D-class undecided items and build a standalone single-file offline HTML confirmation page."""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz"}
+MEDIA_EXTS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".svg",
+    ".mp4", ".mov", ".avi", ".mkv", ".mp3", ".wav", ".m4a",
+    ".psd", ".ai", ".eps", ".dwg", ".dxf", ".step", ".stp",
+}
+SYSTEM_NAMES = {"thumbs.db", "ehthumbs.db", ".ds_store", "desktop.ini"}
+
+
+def _is_system(name: str) -> bool:
+    low = name.casefold()
+    return low in SYSTEM_NAMES or low.startswith(("~$", "._"))
+
+
+def _default_for_doc(item: dict[str, Any], suggested: dict[str, dict[str, str]] | None) -> tuple[str, str]:
+    iid = item["item_id"]
+    if suggested and iid in suggested:
+        dec = suggested[iid].get("decision") or "keep"
+        reason = suggested[iid].get("reason") or item.get("screening") or item.get("hint") or ""
+        return dec, reason
+    hint_text = f"{item.get('name', '')} {item.get('screening', '')} {item.get('hint', '')}"
+    if item.get("recommended_method") == "asset":
+        return "keep", "图纸/素材 PDF，捞回直接存入 90_素材"
+    if re.search(r"客户|标志|logo|第三方|授权|归属不清", hint_text, re.I):
+        return "ask_client", item.get("screening") or "需客户确认归属或公开使用范围"
+    if re.search(r"旧版|过期|临时|草稿|无关|丢弃|drop", hint_text, re.I):
+        return "drop", item.get("screening") or "疑似旧版或无用文件，建议丢弃"
+    return "keep", item.get("screening") or "建议捞回并随本批一起建库"
+
+
+def group_d_items(
+    d_undecided: list[dict[str, Any]],
+    existing_decisions: dict[str, dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Collapse noisy D-class lists into clean review groups before rendering HTML or tables."""
+    if not d_undecided:
+        return []
+
+    sys_items: list[dict[str, Any]] = []
+    archive_items: list[dict[str, Any]] = []
+    media_by_folder: dict[str, list[dict[str, Any]]] = {}
+    doc_items: list[dict[str, Any]] = []
+
+    for item in d_undecided:
+        name = item.get("name") or item.get("item_id", "")
+        suffix = (item.get("suffix") or Path(name).suffix).casefold()
+        folder = item.get("folder") or "."
+        if _is_system(name):
+            sys_items.append(item)
+        elif item.get("kind") == "archive" or suffix in ARCHIVE_EXTS:
+            archive_items.append(item)
+        elif suffix in MEDIA_EXTS or item.get("recommended_method") == "asset":
+            media_by_folder.setdefault(folder, []).append(item)
+        else:
+            doc_items.append(item)
+
+    groups: list[dict[str, Any]] = []
+    if sys_items:
+        groups.append({
+            "group_id": "grp-system",
+            "group_kind": "system",
+            "title": f"系统/Office 临时文件（共 {len(sys_items)} 个）",
+            "folder": "多目录",
+            "pages": 0,
+            "recommended_method": "-",
+            "default_decision": "drop",
+            "default_reason": "系统或 Office 临时文件，建议直接丢弃",
+            "items": [{"item_id": x["item_id"], "name": x["name"], "folder": x.get("folder", "")} for x in sys_items],
+        })
+
+    if archive_items:
+        groups.append({
+            "group_id": "grp-archives",
+            "group_kind": "archive",
+            "title": f"未解压压缩包（共 {len(archive_items)} 个）",
+            "folder": "多目录",
+            "pages": 0,
+            "recommended_method": "-",
+            "default_decision": "drop",
+            "default_reason": "压缩包未自动展开；不需要解压补筛则丢弃",
+            "items": [{"item_id": x["item_id"], "name": x["name"], "folder": x.get("folder", "")} for x in archive_items],
+        })
+
+    for folder, items in sorted(media_by_folder.items()):
+        if len(items) >= 3:
+            joined = " ".join(f"{x.get('name', '')} {x.get('screening', '')}" for x in items)
+            def_dec = "ask_client" if re.search(r"客户|logo|门店|人物|第三方", joined, re.I) else "keep"
+            def_reason = "需确认是否可公开使用" if def_dec == "ask_client" else "同目录产品/图纸素材，整组捞回"
+            groups.append({
+                "group_id": f"grp-media-{len(groups) + 1}",
+                "group_kind": "media_folder",
+                "title": f"文件夹「{folder}」内图片/视频/图纸（共 {len(items)} 份）",
+                "folder": folder,
+                "pages": 0,
+                "recommended_method": "素材直存",
+                "default_decision": def_dec,
+                "default_reason": def_reason,
+                "items": [{"item_id": x["item_id"], "name": x["name"], "folder": folder} for x in items],
+            })
+        else:
+            doc_items.extend(items)
+
+    for item in doc_items:
+        dec, reason = _default_for_doc(item, existing_decisions)
+        groups.append({
+            "group_id": f"doc-{item['item_id']}",
+            "group_kind": "document",
+            "title": item["name"],
+            "folder": item.get("folder") or ".",
+            "pages": item.get("pages") or 0,
+            "recommended_method": item.get("recommended_method") or "local",
+            "default_decision": dec,
+            "default_reason": reason,
+            "items": [{"item_id": item["item_id"], "name": item["name"], "folder": item.get("folder", "")}],
+        })
+    return groups
+
+
+def build_batch_confirm_html(
+    projects: list[dict[str, Any]],
+    output_html: Path,
+    batch_caps: dict[str, int] | None = None,
+) -> Path:
+    """Generate a self-contained single-file offline HTML page for batch approval + grouped D-class decisions."""
+    caps = batch_caps or {"max_reducto_pages_per_batch": 500, "max_reducto_pages_per_project": 200}
+    payload = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "caps": caps,
+        "projects": projects,
+    }
+    data_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+
+    doc_html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>批次建库确认与 D 类文件勾选</title>
+<style>
+  :root {{
+    --bg: #f6f8fb; --card: #ffffff; --text: #1f2937; --muted: #6b7280;
+    --border: #e5e7eb; --primary: #2563eb; --primary-soft: #eff6ff;
+    --warn: #b45309; --warn-bg: #fffbeb; --danger: #b91c1c; --ok: #047857;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: var(--bg); color: var(--text); line-height: 1.5; }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; padding: 20px; }}
+  header {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }}
+  h1 {{ margin: 0 0 6px; font-size: 20px; }}
+  .sub {{ color: var(--muted); font-size: 13px; margin: 0; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 14px 0; }}
+  .kpi {{ background: var(--primary-soft); border-radius: 10px; padding: 10px 12px; }}
+  .kpi .lbl {{ font-size: 12px; color: var(--muted); }}
+  .kpi .val {{ font-size: 18px; font-weight: 700; margin-top: 2px; }}
+  .kpi.warn {{ background: var(--warn-bg); color: var(--warn); }}
+  .toolbar {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; background: var(--card);
+              border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; margin-bottom: 16px; position: sticky; top: 8px; z-index: 10; }}
+  input[type=text], select {{ padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; background: #fff; }}
+  button {{ border: 0; border-radius: 8px; padding: 8px 14px; font-size: 13px; cursor: pointer; font-weight: 600; }}
+  .btn-primary {{ background: var(--primary); color: #fff; }}
+  .btn-secondary {{ background: #e5e7eb; color: var(--text); }}
+  .btn-ok {{ background: var(--ok); color: #fff; }}
+  .proj {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }}
+  .proj-head {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
+  .proj-title {{ font-size: 16px; font-weight: 700; }}
+  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #f3f4f6; margin-left: 6px; }}
+  .badge.warn {{ background: var(--warn-bg); color: var(--warn); }}
+  .proj-controls {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; font-size: 13px; }}
+  .d-list {{ margin-top: 12px; }}
+  .d-row {{ border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 8px; background: #fafafa; }}
+  .d-top {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }}
+  .d-title {{ font-weight: 600; font-size: 13px; }}
+  .d-note {{ font-size: 12px; color: var(--muted); margin-top: 3px; }}
+  .radios {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 13px; }}
+  .radios label {{ display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }}
+  details {{ margin-top: 6px; font-size: 12px; color: var(--muted); }}
+  summary {{ cursor: pointer; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>企业知识库 · 批次开跑确认与 D 类文件勾选页</h1>
+    <p class="sub">离线单文件网页（不需要联网）。请确认各项目的建库方式、画册/PPT 识别引擎与待定 D 类文件去向，确认后点右上角「导出确认文件」，把下载的 <code>batch-approval.json</code> 交给批量脚本继续跑完。</p>
+    <div class="kpis" id="kpis"></div>
+  </header>
+
+  <div class="toolbar">
+    <label>确认人姓名：<input type="text" id="approver" placeholder="请填写姓名" /></label>
+    <button class="btn-secondary" onclick="applyAllRecommended()">全部按建议勾选</button>
+    <button class="btn-secondary" onclick="allFallbackMineru()">付费页数全改免费 MinerU</button>
+    <button class="btn-ok" onclick="exportApproval()">导出确认文件（batch-approval.json）</button>
+    <span id="statusMsg" style="font-size:12px;color:#047857;"></span>
+  </div>
+
+  <div id="projects"></div>
+</div>
+
+<script>
+const PAYLOAD = {data_json};
+const state = {{}};
+
+function initState() {{
+  for (const p of PAYLOAD.projects) {{
+    const dMap = {{}};
+    for (const g of (p.d_groups || [])) {{
+      dMap[g.group_id] = g.default_decision || 'keep';
+    }}
+    state[p.project_id] = {{
+      mode: p.mode || '极速版',
+      fallback_mineru: !!p.fallback_mineru,
+      d_choices: dMap
+    }};
+  }}
+}}
+
+function renderKpis() {{
+  let mineru = 0, reducto = 0, dGroups = 0, active = 0;
+  for (const p of PAYLOAD.projects) {{
+    const st = state[p.project_id];
+    if (st.mode === '跳过') continue;
+    active++;
+    if (st.fallback_mineru) {{
+      mineru += (p.mineru_pages || 0) + (p.reducto_pages || 0);
+    }} else {{
+      mineru += (p.mineru_pages || 0);
+      reducto += (p.reducto_pages || 0);
+    }}
+    dGroups += (p.d_groups || []).length;
+  }}
+  const cap = PAYLOAD.caps.max_reducto_pages_per_batch || 500;
+  const overCap = reducto > cap;
+  document.getElementById('kpis').innerHTML = `
+    <div class="kpi"><div class="lbl">本次开跑项目</div><div class="val">${{active}} / ${{PAYLOAD.projects.length}}</div></div>
+    <div class="kpi"><div class="lbl">免费 MinerU 总页数</div><div class="val">${{mineru}} 页</div></div>
+    <div class="kpi ${{overCap ? 'warn' : ''}}"><div class="lbl">付费 Reducto 总页数（上限 ${{cap}}）</div><div class="val">${{reducto}} 页</div></div>
+    <div class="kpi"><div class="lbl">D 类待定分组</div><div class="val">${{dGroups}} 组</div></div>
+  `;
+}}
+
+function esc(s) {{
+  return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+}}
+
+function renderProjects() {{
+  const box = document.getElementById('projects');
+  box.innerHTML = PAYLOAD.projects.map(p => {{
+    const st = state[p.project_id];
+    const groups = p.d_groups || [];
+    const projCap = PAYLOAD.caps.max_reducto_pages_per_project || 200;
+    const overProj = !st.fallback_mineru && (p.reducto_pages || 0) > projCap;
+    const dHtml = groups.length === 0
+      ? '<div style="margin-top:10px;font-size:13px;color:#047857;">√ 无待定 D 类文件</div>'
+      : `<div class="d-list">` + groups.map(g => {{
+          const chosen = st.d_choices[g.group_id] || 'keep';
+          const filesPreview = (g.items || []).slice(0, 30).map(it => `<li>${{esc(it.folder ? it.folder + '/' : '')}}${{esc(it.name)}}</li>`).join('');
+          const more = g.items.length > 30 ? `<li>…另有 ${{g.items.length - 30}} 份</li>` : '';
+          return `
+            <div class="d-row">
+              <div class="d-top">
+                <div>
+                  <div class="d-title">${{esc(g.title)}} ${{g.pages ? `（${{g.pages}} 页）` : ''}}</div>
+                  <div class="d-note">所在目录：${{esc(g.folder)}} ｜ 建议：${{esc(g.default_reason)}}</div>
+                </div>
+                <div class="radios">
+                  <label><input type="radio" name="d_${{p.project_id}}_${{g.group_id}}" value="keep" ${{chosen === 'keep' ? 'checked' : ''}} onchange="setD('${{p.project_id}}','${{g.group_id}}','keep')"> 一起捞回入库</label>
+                  <label><input type="radio" name="d_${{p.project_id}}_${{g.group_id}}" value="drop" ${{chosen === 'drop' ? 'checked' : ''}} onchange="setD('${{p.project_id}}','${{g.group_id}}','drop')"> 丢弃不用</label>
+                  <label><input type="radio" name="d_${{p.project_id}}_${{g.group_id}}" value="ask_client" ${{chosen === 'ask_client' ? 'checked' : ''}} onchange="setD('${{p.project_id}}','${{g.group_id}}','ask_client')"> 留给客户确认</label>
+                </div>
+              </div>
+              ${{g.items.length > 1 ? `<details><summary>展开查看组内 ${{g.items.length}} 个文件名</summary><ul>${{filesPreview}}${{more}}</ul></details>` : ''}}
+            </div>
+          `;
+        }}).join('') + `</div>`;
+
+    return `
+      <div class="proj">
+        <div class="proj-head">
+          <div>
+            <span class="proj-title">${{esc(p.project_id)}} · ${{esc(p.company)}}</span>
+            <span class="badge">免费 ${{p.mineru_pages || 0}} 页</span>
+            <span class="badge ${{overProj ? 'warn' : ''}}">画册/PPT ${{p.reducto_pages || 0}} 页</span>
+            <span class="badge">预计 ${{esc(p.estimate_time || '-')}}</span>
+          </div>
+          <div style="font-size:12px;color:#6b7280;">计划指纹：${{esc((p.plan_digest || '').slice(0, 12))}}</div>
+        </div>
+        <div class="proj-controls">
+          <label>建库模式：
+            <select onchange="setMode('${{p.project_id}}', this.value)">
+              <option value="极速版" ${{st.mode === '极速版' ? 'selected' : ''}}>极速版（全读画册/PPT，跳过逐页核对和双确认网页）</option>
+              <option value="完整版" ${{st.mode === '完整版' ? 'selected' : ''}}>完整版（全读 + 逐页核对 + 客户网页）</option>
+              <option value="跳过" ${{st.mode === '跳过' ? 'selected' : ''}}>本次先跳过</option>
+            </select>
+          </label>
+          <label><input type="checkbox" ${{st.fallback_mineru ? 'checked' : ''}} onchange="setFallback('${{p.project_id}}', this.checked)" /> 画册/PPT 改用免费 MinerU（省去付费页数）</label>
+        </div>
+        ${{dHtml}}
+      </div>
+    `;
+  }}).join('');
+  renderKpis();
+}}
+
+function setMode(pid, val) {{ state[pid].mode = val; renderKpis(); }}
+function setFallback(pid, val) {{ state[pid].fallback_mineru = !!val; renderProjects(); }}
+function setD(pid, gid, val) {{ state[pid].d_choices[gid] = val; }}
+
+function applyAllRecommended() {{
+  initState();
+  renderProjects();
+  document.getElementById('statusMsg').textContent = '已恢复全部默认建议';
+}}
+
+function allFallbackMineru() {{
+  for (const pid of Object.keys(state)) state[pid].fallback_mineru = true;
+  renderProjects();
+  document.getElementById('statusMsg').textContent = '已全部切换为免费 MinerU';
+}}
+
+function exportApproval() {{
+  const approver = document.getElementById('approver').value.trim();
+  if (!approver) {{
+    alert('请先在上方填写确认人姓名！');
+    document.getElementById('approver').focus();
+    return;
+  }}
+  const projDecisions = {{}};
+  const approvedIds = [];
+  for (const p of PAYLOAD.projects) {{
+    const st = state[p.project_id];
+    if (st.mode === '跳过') continue;
+    approvedIds.push(p.project_id);
+    const dFlat = [];
+    for (const g of (p.d_groups || [])) {{
+      const dec = st.d_choices[g.group_id] || g.default_decision || 'keep';
+      for (const it of (g.items || [])) {{
+        dFlat.push({{ item_id: it.item_id, decision: dec, reason: g.default_reason || '' }});
+      }}
+    }}
+    projDecisions[p.project_id] = {{
+      project_id: p.project_id,
+      plan_digest: p.plan_digest,
+      mode: st.mode,
+      fallback_mineru: st.fallback_mineru,
+      d_decisions: dFlat
+    }};
+  }}
+  const out = {{
+    schema: 'batch-approval.v1',
+    approved_by: approver,
+    approved_at: new Date().toISOString().slice(0, 19),
+    evidence: `确认人 ${{approver}} 通过离线确认页同意开跑：${{approvedIds.join('、')}}`,
+    projects: projDecisions
+  }};
+  const blob = new Blob([JSON.stringify(out, null, 2)], {{ type: 'application/json;charset=utf-8' }});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'batch-approval.json';
+  a.click();
+  document.getElementById('statusMsg').textContent = `已导出 batch-approval.json（共 ${{approvedIds.length}} 个项目）`;
+}}
+
+initState();
+renderProjects();
+</script>
+</body>
+</html>
+"""
+    output_html.parent.mkdir(parents=True, exist_ok=True)
+    output_html.write_text(doc_html, encoding="utf-8")
+    return output_html
+
+
+def load_batch_approval(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise SystemExit(f"找不到确认文件：{path}")
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or data.get("schema") != "batch-approval.v1":
+        raise SystemExit(f"确认文件格式不正确（应为 batch-approval.v1）：{path}")
+    if not str(data.get("approved_by") or "").strip():
+        raise SystemExit("确认文件缺少确认人姓名 approved_by。")
+    if not str(data.get("evidence") or "").strip():
+        raise SystemExit("确认文件缺少确认原话 evidence。")
+    if not isinstance(data.get("projects"), dict) or not data["projects"]:
+        raise SystemExit("确认文件中没有选中任何项目。")
+    return data
