@@ -140,6 +140,21 @@ def safe_folder_name(name: str) -> str:
     return cleaned[:70] or "company"
 
 
+def default_work_root() -> Path:
+    """Choose a fixed local disk workspace directory automatically (never on SMB/network shares)."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.GetDriveTypeW("D:\\") == 3:  # DRIVE_FIXED
+                return Path("D:/KB-Batch/workspace")
+        except Exception:
+            pass
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "batch-kb" / "workspace"
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "batch-kb" / "workspace"
+
+
 # ---------- 配置与任务表 ----------
 
 def load_config(work_root: Path) -> dict[str, Any]:
@@ -581,7 +596,7 @@ def run_pool(pids: list[str], worker, workers: int) -> None:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    work = Path(args.work_root).resolve()
+    work = Path(args.work_root or default_work_root()).resolve()
     work.mkdir(parents=True, exist_ok=True)
     (work / "projects").mkdir(exist_ok=True)
     (work / "staged_vaults").mkdir(exist_ok=True)
@@ -590,7 +605,25 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     skills_dir = Path(args.skills_dir).resolve() if args.skills_dir else default_skills_dir()
     profile_path = Path(args.storage_profile).resolve() if args.storage_profile else (work / STORAGE_PROFILE_NAME)
-    if not profile_path.is_file():
+    shared_root = (getattr(args, "shared_root", "") or "").strip().rstrip("\\/")
+    drive_maps = getattr(args, "drive_map", None) or []
+    if shared_root or drive_maps:
+        profile = load_storage_profile(profile_path if profile_path.is_file() else None)
+        if shared_root:
+            sroot = Path(shared_root)
+            profile.shared_vault_root = str(sroot / "01_Obsidian知识库")
+            profile.shared_package_root = str(sroot / "02_初筛包归档")
+            profile.shared_registry_dir = str(sroot / "_hub" / "registry")
+        for item in drive_maps:
+            if "=" in item:
+                drv, target = item.split("=", 1)
+                drv = drv.strip().rstrip("\\/")
+                if len(drv) == 1 and drv.isalpha():
+                    drv += ":"
+                if drv and target.strip():
+                    profile.drive_mappings[drv.upper()] = target.strip().rstrip("\\/")
+        save_storage_profile(profile_path, profile)
+    elif not profile_path.is_file():
         save_storage_profile(profile_path, load_storage_profile(None))
 
     cfg_path = work / CONFIG_NAME
@@ -1433,11 +1466,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="初始化工作区并导入项目清单")
-    p_init.add_argument("--work-root", required=True)
+    p_init.add_argument("--work-root", default="", help="本机工作区路径（默认自动选固定本地盘目录）")
     p_init.add_argument("--raw-root", default="")
     p_init.add_argument("--csv", default="", help="可选：按 CSV 导入任意命名的项目目录")
     p_init.add_argument("--skills-dir", default="")
     p_init.add_argument("--storage-profile", default="")
+    p_init.add_argument("--shared-root", default="", help="共享盘根目录（自动配置 01_Obsidian知识库 与 02_初筛包归档）")
+    p_init.add_argument("--drive-map", action="append", default=[], help="盘符映射，如 K:=\\\\fileserver\\kb-share（可重复）")
 
     for name, text in (
         ("doctor", "检查本机环境与空间"),
@@ -1453,7 +1488,7 @@ def main(argv: list[str] | None = None) -> int:
         ("status", "刷新并查看进度总览"),
     ):
         p = sub.add_parser(name, help=text)
-        p.add_argument("--work-root", required=True)
+        p.add_argument("--work-root", default="", help="本机工作区路径（默认自动选固定本地盘目录）")
         p.add_argument("--projects", default="", help="只处理指定项目，如 P-001,P-002")
         p.add_argument("--workers", type=int, default=0, help="并发数（默认 1）")
         p.add_argument("--dry-run", action="store_true", help="演示/预览，不真正改动或调 AI")
@@ -1470,6 +1505,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--force-merge", action="store_true", help="强制合并更新已有共享库")
 
     args = parser.parse_args(argv)
+    args.work_root = args.work_root or str(default_work_root())
     if args.command == "init":
         return cmd_init(args)
     if args.command == "doctor":

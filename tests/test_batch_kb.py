@@ -556,6 +556,29 @@ class BatchKbTests(unittest.TestCase):
             self.assertIn("🔴 失败/需处理：**1**", report_md)
             self.assertIn("✅ 已发布共享", report_md)
 
+    def test_init_shared_root_and_default_work_root(self) -> None:
+        dw = batch_kb.default_work_root()
+        self.assertTrue(str(dw).endswith("workspace"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            empty_shared = root / "brand_new_share"
+            empty_shared.mkdir()  # Empty shared root without 01_Obsidian知识库 or 02_初筛包归档 yet
+            raw_root = root / "raw"
+            make_pdf(raw_root / "P-001_丙公司/手册.pdf", pages=2, landscape=False, text="ok " * 20)
+
+            rc = batch_kb.main([
+                "init", "--work-root", str(work), "--raw-root", str(raw_root),
+                "--skills-dir", str(SKILLS_ROOT),
+                "--shared-root", str(empty_shared),
+                "--drive-map", "K:=\\\\192.0.2.10\\kb-share",
+            ])
+            self.assertEqual(rc, 0)
+            prof = storage_utils.load_storage_profile(work / batch_kb.STORAGE_PROFILE_NAME)
+            self.assertEqual(prof.shared_vault_root, str(empty_shared / "01_Obsidian知识库"))
+            self.assertEqual(prof.shared_package_root, str(empty_shared / "02_初筛包归档"))
+            self.assertEqual(prof.drive_mappings.get("K:"), "\\\\192.0.2.10\\kb-share")
+
 
 if __name__ == "__main__":
     unittest.main()
