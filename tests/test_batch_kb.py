@@ -556,6 +556,20 @@ class BatchKbTests(unittest.TestCase):
             self.assertIn("🔴 失败/需处理：**1**", report_md)
             self.assertIn("✅ 已发布共享", report_md)
 
+            # Batch webpages, approvals, and reports are also archived under <shared_root>/03_批量建库记录/<batch>/
+            batch_dirs = list((shared_root / "03_批量建库记录").iterdir())
+            self.assertEqual(len(batch_dirs), 1)
+            bdir = batch_dirs[0]
+            self.assertIn("测试员", bdir.name)
+            for expected_name in (
+                batch_kb.CONFIRM_HTML,
+                batch_kb.SUMMARY_MD,
+                "batch-approval.json",
+                batch_kb.REPORT_MD,
+                batch_kb.RELEASE_LOG,
+            ):
+                self.assertTrue((bdir / expected_name).is_file(), f"missing shared batch file: {expected_name}")
+
     def test_init_shared_root_and_default_work_root(self) -> None:
         dw = batch_kb.default_work_root()
         self.assertTrue(str(dw).endswith("workspace"))
@@ -577,6 +591,7 @@ class BatchKbTests(unittest.TestCase):
             prof = storage_utils.load_storage_profile(work / batch_kb.STORAGE_PROFILE_NAME)
             self.assertEqual(prof.shared_vault_root, str(empty_shared / "01_Obsidian知识库"))
             self.assertEqual(prof.shared_package_root, str(empty_shared / "02_初筛包归档"))
+            self.assertEqual(prof.shared_batch_reports_root, str(empty_shared / "03_批量建库记录"))
             self.assertEqual(prof.drive_mappings.get("K:"), "\\\\192.0.2.10\\kb-share")
 
 

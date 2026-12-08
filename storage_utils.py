@@ -29,6 +29,7 @@ class StorageProfile:
 
     shared_vault_root: str = ""
     shared_package_root: str = ""
+    shared_batch_reports_root: str = ""
     registry_dir: str = ""
     canonical_unc_prefix: str = ""
     drive_mappings: dict[str, str] = field(default_factory=dict)
@@ -42,11 +43,19 @@ class StorageProfile:
             return Path(self.shared_vault_root).parent / "_hub" / "registry"
         return None
 
+    def resolved_batch_reports_root(self) -> Path | None:
+        if self.shared_batch_reports_root:
+            return Path(self.shared_batch_reports_root)
+        if self.shared_vault_root:
+            return Path(self.shared_vault_root).parent / "03_批量建库记录"
+        return None
+
 
 def default_storage_profile() -> StorageProfile:
     return StorageProfile(
         shared_vault_root="",
         shared_package_root="",
+        shared_batch_reports_root="",
         registry_dir="",
         canonical_unc_prefix="",
         drive_mappings={},
@@ -64,6 +73,7 @@ def load_storage_profile(path: Path | None) -> StorageProfile:
     return StorageProfile(
         shared_vault_root=str(data.get("shared_vault_root") or ""),
         shared_package_root=str(data.get("shared_package_root") or ""),
+        shared_batch_reports_root=str(data.get("shared_batch_reports_root") or ""),
         registry_dir=str(data.get("registry_dir") or ""),
         canonical_unc_prefix=str(data.get("canonical_unc_prefix") or ""),
         drive_mappings={str(k).upper(): str(v) for k, v in (data.get("drive_mappings") or {}).items()},

@@ -630,6 +630,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             sroot = Path(shared_root)
             profile.shared_vault_root = str(sroot / "01_Obsidian知识库")
             profile.shared_package_root = str(sroot / "02_初筛包归档")
+            profile.shared_batch_reports_root = str(sroot / "03_批量建库记录")
             profile.shared_registry_dir = str(sroot / "_hub" / "registry")
         for item in drive_maps:
             if "=" in item:
@@ -929,6 +930,51 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
                     最近说明=res["summary"], 需人处理=res["human_action"])
 
 
+def _sync_reports_to_shared(
+    cfg: dict[str, Any],
+    *,
+    submitter: str = "",
+    approval_file: Path | None = None,
+    storage_profile_path: str = "",
+) -> Path | None:
+    """Copy batch-level webpages, approvals, and reports to <shared_root>/03_批量建库记录/<batch>/."""
+    if DRY_RUN:
+        return None
+    work = Path(cfg["work_root"])
+    p_arg = Path(storage_profile_path).resolve() if storage_profile_path else Path(cfg["storage_profile"])
+    profile = load_storage_profile(p_arg)
+    root = profile.resolved_batch_reports_root()
+    if not root:
+        return None
+
+    batch_name = str(cfg.get("batch_archive_name") or "").strip()
+    if not batch_name:
+        tag = safe_folder_name(submitter if submitter and submitter != "optimizer" else work.name)
+        batch_name = f"{datetime.now():%Y-%m-%d_%H%M}_{tag}"
+        cfg["batch_archive_name"] = batch_name
+        cfg_path = work / CONFIG_NAME
+        if cfg_path.is_file():
+            disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            disk_cfg["batch_archive_name"] = batch_name
+            cfg_path.write_text(json.dumps(disk_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    dst = root / batch_name
+    dst.mkdir(parents=True, exist_ok=True)
+    reports = work / "reports"
+    copied = 0
+    for fname in (CONFIRM_HTML, SUMMARY_MD, SUMMARY_CSV, REPORT_MD, REPORT_CSV, REPORT_JSON, PUBLISH_CSV, RELEASE_LOG):
+        src = reports / fname
+        if src.is_file():
+            shutil.copy2(long_path(src), long_path(dst / fname))
+            copied += 1
+    if approval_file and approval_file.is_file():
+        shutil.copy2(long_path(approval_file), long_path(dst / "batch-approval.json"))
+        copied += 1
+    if copied:
+        log(f"已同步批次网页与报告到共享目录：{dst}")
+    return dst
+
+
 def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]], *, do_plan: bool = True) -> int:
     pids = selected_pids(tasks, args.only)
     submitter = getattr(args, "submitted_by", "") or "optimizer"
@@ -936,6 +982,7 @@ def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dic
     run_pool(pids, lambda pid: _prep_one(cfg, tasks, pid, submitter, do_plan), workers)
     if do_plan and not DRY_RUN:
         _collect_stage1_summary(cfg, tasks, pids)
+        _sync_reports_to_shared(cfg, submitter=submitter)
     return 0
 
 
@@ -1114,6 +1161,9 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
                 log(f"{pid} 自动发布被拦截（已保留本机库与临时文件）：{exc}")
     if not DRY_RUN:
         cmd_report(args, cfg, tasks)
+        ap_path = Path(args.approval).resolve() if getattr(args, "approval", "") else None
+        if ap_path and ap_path.is_file():
+            _sync_reports_to_shared(cfg, approval_file=ap_path, storage_profile_path=getattr(args, "storage_profile", ""))
     return 0
 
 
@@ -1260,6 +1310,7 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
     (reports / REPORT_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
     (reports / REPORT_JSON).write_text(json.dumps({"generated_at": now(), "projects": rows}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"已生成批量建库报告：{reports / REPORT_MD}\n发布选择表：{reports / PUBLISH_CSV}")
+    _sync_reports_to_shared(cfg, storage_profile_path=getattr(args, "storage_profile", ""))
     return 0
 
 
@@ -1487,6 +1538,8 @@ def cmd_release(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, 
     force_merge = bool(getattr(args, "force_merge", False))
     for pid in sorted(chosen_pids):
         _release_one(cfg, tasks, pid, profile, force_merge=force_merge)
+    if not DRY_RUN:
+        _sync_reports_to_shared(cfg, storage_profile_path=getattr(args, "storage_profile", ""))
     return 0
 
 
