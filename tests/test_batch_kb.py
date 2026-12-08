@@ -818,9 +818,10 @@ class SafetyFixTests(unittest.TestCase):
 
             c1 = write_csv(root / "b1.csv", [["P-001", "甲公司", "", "张三", str(raw1), "极速版"]])
             self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1), "--shared-root", str(shared)]), 0)
-            (work / "reports").mkdir(parents=True, exist_ok=True)
-            (work / "reports" / batch_kb.REPORT_MD).write_text("# batch 1\n", encoding="utf-8")
             cfg = batch_kb.load_config(work)
+            batch1_reports = batch_kb._batch_reports_dir(cfg, cfg["current_batch"])
+            batch1_reports.mkdir(parents=True, exist_ok=True)
+            (batch1_reports / batch_kb.REPORT_MD).write_text("# batch 1\n", encoding="utf-8")
             dst1 = batch_kb._sync_reports_to_shared(cfg, submitter="张三")
             self.assertIsNotNone(dst1)
             assert dst1 is not None
@@ -834,8 +835,10 @@ class SafetyFixTests(unittest.TestCase):
             c2 = write_csv(root / "b2.csv", [["P-002", "乙公司", "", "张三", str(raw2), "极速版"]])
             self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c2)]), 0)
             self.assertNotIn("batch_archive_name", batch_kb.load_config(work))
-            (work / "reports" / batch_kb.REPORT_MD).write_text("# batch 2\n", encoding="utf-8")
             cfg2 = batch_kb.load_config(work)
+            batch2_reports = batch_kb._batch_reports_dir(cfg2, cfg2["current_batch"])
+            batch2_reports.mkdir(parents=True, exist_ok=True)
+            (batch2_reports / batch_kb.REPORT_MD).write_text("# batch 2\n", encoding="utf-8")
             dst2 = batch_kb._sync_reports_to_shared(cfg2, submitter="张三")
             self.assertIsNotNone(dst2)
             assert dst2 is not None
@@ -1189,11 +1192,35 @@ class SafetyFixTests(unittest.TestCase):
                     w.writeheader()
                     w.writerows(rows)
 
+            batch_kb._append_release_record(batch_kb.load_config(work), {
+                "project_id": "P-001", "batch_id": b1, "broken_links": 0, "wiki_broken": 0,
+            })
+            batch_kb._sync_reports_to_shared(batch_kb.load_config(work), batch_id=b1)
+
             # Import Batch 2 (P-002) and generate Batch 2's shared archive folder.
             c2 = write_csv(root / "b2.csv", [["P-002", "乙公司", "", "张三", str(raw2), "极速版"]])
             self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c2)]), 0)
             b2 = batch_kb.load_config(work)["current_batch"]
             self.assertNotEqual(b1, b2)
+
+            # Before Batch 2 has generated its own reports, syncing must not copy Batch 1's global reports.
+            cfg2 = batch_kb.load_config(work)
+            dst2 = batch_kb._sync_reports_to_shared(cfg2, batch_id=b2)
+            self.assertIsNotNone(dst2)
+            assert dst2 is not None
+            for fname in (batch_kb.REPORT_MD, batch_kb.REPORT_JSON, batch_kb.PUBLISH_CSV, batch_kb.RELEASE_LOG):
+                self.assertFalse((dst2 / fname).exists(), f"Batch 2 inherited Batch 1's {fname}")
+
+            # A previously contaminated Batch 2 archive is scrubbed of generated report files, while
+            # unrelated files in that archive are preserved.
+            for fname in (batch_kb.REPORT_MD, batch_kb.PUBLISH_CSV, batch_kb.RELEASE_LOG):
+                (dst2 / fname).write_text("stale Batch 1 content", encoding="utf-8")
+            sentinel = dst2 / "manual-note.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            batch_kb._sync_reports_to_shared(cfg2, batch_id=b2)
+            for fname in (batch_kb.REPORT_MD, batch_kb.PUBLISH_CSV, batch_kb.RELEASE_LOG):
+                self.assertFalse((dst2 / fname).exists(), f"stale generated file was not removed: {fname}")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
 
             # Even though work/reports/publish-selection.csv still has P-001 marked 是 from Batch 1,
             # `release --from-selection` for Batch 2 must NOT pick up P-001.
@@ -1213,12 +1240,33 @@ class SafetyFixTests(unittest.TestCase):
             b2_dir = cfg_now["batch_archive_map"][b2]
             self.assertNotEqual(b1_dir, b2_dir)
 
+            batch_kb._append_release_record(batch_kb.load_config(work), {
+                "project_id": "P-002", "batch_id": b2, "broken_links": 0, "wiki_broken": 0,
+            })
+            batch_kb._sync_reports_to_shared(batch_kb.load_config(work), batch_id=b2)
+            b1_log = (shared / "03_批量建库记录" / b1_dir / batch_kb.RELEASE_LOG).read_text(encoding="utf-8")
+            b2_log = (shared / "03_批量建库记录" / b2_dir / batch_kb.RELEASE_LOG).read_text(encoding="utf-8")
+            all_log = (work / "reports" / batch_kb.RELEASE_LOG).read_text(encoding="utf-8")
+            self.assertIn('"project_id": "P-001"', b1_log)
+            self.assertNotIn('"project_id": "P-002"', b1_log)
+            self.assertIn('"project_id": "P-002"', b2_log)
+            self.assertNotIn('"project_id": "P-001"', b2_log)
+            self.assertEqual(len(all_log.splitlines()), 2)
+
             # Re-running `report --batch <b1>` updates Batch 1's own archive folder, NOT Batch 2's!
             self.assertEqual(batch_kb.main(["report", "--work-root", str(work), "--batch", b1]), 0)
             b1_shared_json = json.loads((shared / "03_批量建库记录" / b1_dir / batch_kb.REPORT_JSON).read_text(encoding="utf-8"))
             b2_shared_json = json.loads((shared / "03_批量建库记录" / b2_dir / batch_kb.REPORT_JSON).read_text(encoding="utf-8"))
             self.assertEqual([r["项目ID"] for r in b1_shared_json["projects"]], ["P-001"])
             self.assertEqual([r["项目ID"] for r in b2_shared_json["projects"]], ["P-002"])
+
+            # The explicit all-batches report has its own archive and does not overwrite either batch archive.
+            self.assertEqual(batch_kb.main(["report", "--work-root", str(work), "--batch", "all"]), 0)
+            all_cfg = batch_kb.load_config(work)
+            all_dir = all_cfg["all_batches_archive_name"]
+            self.assertNotIn(all_dir, (b1_dir, b2_dir))
+            all_shared_json = json.loads((shared / "03_批量建库记录" / all_dir / batch_kb.REPORT_JSON).read_text(encoding="utf-8"))
+            self.assertEqual([r["项目ID"] for r in all_shared_json["projects"]], ["P-001", "P-002"])
 
 
 if __name__ == "__main__":

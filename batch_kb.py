@@ -1178,7 +1178,7 @@ def _sync_reports_to_shared(
     submitter: str = "",
     approval_file: Path | None = None,
     storage_profile_path: str = "",
-    batch_id: str = "",
+    batch_id: str | None = None,
 ) -> Path | None:
     """Copy batch-level webpages, approvals, and reports to <shared_root>/03_批量建库记录/<batch>/."""
     if DRY_RUN:
@@ -1190,9 +1190,12 @@ def _sync_reports_to_shared(
     if not root:
         return None
 
-    bid = (batch_id or "").strip() or str(cfg.get("current_batch") or "").strip()
+    all_batches = batch_id == ""
+    bid = str(cfg.get("current_batch") or "").strip() if batch_id is None else batch_id.strip()
     archive_map = dict(cfg.get("batch_archive_map") or {})
-    if bid and bid in archive_map:
+    if all_batches:
+        batch_name = str(cfg.get("all_batches_archive_name") or "").strip()
+    elif bid and bid in archive_map:
         batch_name = str(archive_map[bid]).strip()
     elif not bid:
         batch_name = str(cfg.get("batch_archive_name") or "").strip()
@@ -1208,19 +1211,23 @@ def _sync_reports_to_shared(
             candidate = f"{base_name}_{idx}"
             idx += 1
         batch_name = candidate
-        if bid:
+        if all_batches:
+            cfg["all_batches_archive_name"] = batch_name
+        elif bid:
             archive_map[bid] = batch_name
             cfg["batch_archive_map"] = archive_map
-        if not bid or bid == str(cfg.get("current_batch") or "").strip():
+        if not all_batches and (not bid or bid == str(cfg.get("current_batch") or "").strip()):
             cfg["batch_archive_name"] = batch_name
         cfg_path = work / CONFIG_NAME
         if cfg_path.is_file():
             disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if bid:
+            if all_batches:
+                disk_cfg["all_batches_archive_name"] = batch_name
+            elif bid:
                 disk_map = dict(disk_cfg.get("batch_archive_map") or {})
                 disk_map[bid] = batch_name
                 disk_cfg["batch_archive_map"] = disk_map
-            if not bid or bid == str(disk_cfg.get("current_batch") or "").strip():
+            if not all_batches and (not bid or bid == str(disk_cfg.get("current_batch") or "").strip()):
                 disk_cfg["batch_archive_name"] = batch_name
             cfg_path.write_text(json.dumps(disk_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -1229,17 +1236,55 @@ def _sync_reports_to_shared(
     reports = work / "reports"
     batch_dir = _batch_reports_dir(cfg, bid)
     copied = 0
-    for fname in (CONFIRM_HTML, SUMMARY_MD, SUMMARY_CSV, REPORT_MD, REPORT_CSV, REPORT_JSON, PUBLISH_CSV, RELEASE_LOG):
-        src = (batch_dir / fname) if (batch_dir / fname).is_file() else (reports / fname)
+    report_files = (CONFIRM_HTML, SUMMARY_MD, SUMMARY_CSV, REPORT_MD, REPORT_CSV, REPORT_JSON, PUBLISH_CSV, RELEASE_LOG)
+    batch_pids = set(selected_pids(load_tasks(work), set(), bid, include_skipped=True)) if bid else set()
+    for fname in report_files:
+        src = batch_dir / fname if bid else reports / fname
+        if bid and fname == RELEASE_LOG and not src.is_file():
+            aggregate_log = reports / RELEASE_LOG
+            if aggregate_log.is_file():
+                matching_records: list[str] = []
+                for line in aggregate_log.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    record_batch = str(record.get("batch_id") or "").strip()
+                    if record_batch == bid or (not record_batch and record.get("project_id") in batch_pids):
+                        matching_records.append(line)
+                if matching_records:
+                    batch_dir.mkdir(parents=True, exist_ok=True)
+                    src.write_text("\n".join(matching_records) + "\n", encoding="utf-8")
         if src.is_file():
             shutil.copy2(long_path(src), long_path(dst / fname))
             copied += 1
+        elif bid or all_batches:
+            (dst / fname).unlink(missing_ok=True)
     if approval_file and approval_file.is_file():
         shutil.copy2(long_path(approval_file), long_path(dst / "batch-approval.json"))
         copied += 1
     if copied:
         log(f"已同步批次网页与报告到共享目录：{dst}")
     return dst
+
+
+def _append_release_record(cfg: dict[str, Any], record: dict[str, Any]) -> None:
+    """Append a release to both the workspace-wide log and its batch-specific log."""
+    work = Path(cfg["work_root"])
+    release_logs = [work / "reports" / RELEASE_LOG]
+    batch_id = str(record.get("batch_id") or "").strip()
+    if batch_id:
+        batch_dir = _batch_reports_dir(cfg, batch_id)
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        release_logs.insert(0, batch_dir / RELEASE_LOG)
+
+    serialized = json.dumps(record, ensure_ascii=False) + "\n"
+    for log_path in release_logs:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(serialized)
 
 
 def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]], *, do_plan: bool = True) -> int:
@@ -1898,6 +1943,7 @@ def _release_one(
         rec = {
             "schema": "release-receipt.v1",
             "project_id": pid,
+            "batch_id": row.get("批次", ""),
             "company": row["公司名"],
             "owner": row["负责人"],
             "released_at": datetime.now().isoformat(timespec="seconds"),
@@ -1931,9 +1977,7 @@ def _release_one(
         reg_dir.mkdir(parents=True, exist_ok=True)
         with (reg_dir / "releases.jsonl").open("a", encoding="utf-8", newline="\n") as rfh:
             rfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    (work / "reports").mkdir(parents=True, exist_ok=True)
-    with (work / "reports" / RELEASE_LOG).open("a", encoding="utf-8", newline="\n") as lfh:
-        lfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _append_release_record(cfg, rec)
 
     update_task(work, tasks, pid, 状态="已发布共享", 阶段="已发布共享", 问题类别="", 需人处理="",
                 最近说明=f"已发布至 {target_vault}")
