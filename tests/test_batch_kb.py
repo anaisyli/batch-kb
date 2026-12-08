@@ -1104,6 +1104,8 @@ class SafetyFixTests(unittest.TestCase):
             html_text = html_path.read_text(encoding="utf-8")
             self.assertIn("AI 自处理", html_text)
             self.assertIn("本机未配 Reducto API", html_text)
+            self.assertIn("看图页会发给当前使用的 AI 服务", html_text)
+            self.assertNotIn("不传云端", html_text)
             self.assertIn('"reducto_pages": 0', html_text)
 
     def test_website_candidate_discovery_confirm_and_sync(self) -> None:
@@ -1157,6 +1159,66 @@ class SafetyFixTests(unittest.TestCase):
             self.assertEqual(batch_kb.load_tasks(work)["P-001"]["官网"], "")
             kb_cfg = json.loads((p["run"] / "kb-config.json").read_text(encoding="utf-8"))
             self.assertEqual(kb_cfg["websites"], [])
+
+    def test_release_and_reports_are_isolated_by_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            shared = root / "shared"
+            raw1, raw2 = root / "raw1", root / "raw2"
+            raw1.mkdir()
+            raw2.mkdir()
+            (raw1 / "a.txt").write_text("a", encoding="utf-8")
+            (raw2 / "b.txt").write_text("b", encoding="utf-8")
+
+            c1 = write_csv(root / "b1.csv", [["P-001", "甲公司", "", "张三", str(raw1), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1), "--shared-root", str(shared)]), 0)
+            b1 = batch_kb.load_config(work)["current_batch"]
+
+            # Batch 1 produces report & shared publish-selection.csv with P-001 marked 发布=是.
+            self.assertEqual(batch_kb.main(["report", "--work-root", str(work)]), 0)
+            for sel_path in (
+                work / "reports" / batch_kb.PUBLISH_CSV,
+                batch_kb._batch_reports_dir(batch_kb.load_config(work), b1) / batch_kb.PUBLISH_CSV,
+            ):
+                with sel_path.open(encoding="utf-8-sig", newline="") as fh:
+                    rows = list(csv.DictReader(fh))
+                rows[0]["发布"] = "是"
+                with sel_path.open("w", encoding="utf-8-sig", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                    w.writeheader()
+                    w.writerows(rows)
+
+            # Import Batch 2 (P-002) and generate Batch 2's shared archive folder.
+            c2 = write_csv(root / "b2.csv", [["P-002", "乙公司", "", "张三", str(raw2), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c2)]), 0)
+            b2 = batch_kb.load_config(work)["current_batch"]
+            self.assertNotEqual(b1, b2)
+
+            # Even though work/reports/publish-selection.csv still has P-001 marked 是 from Batch 1,
+            # `release --from-selection` for Batch 2 must NOT pick up P-001.
+            with self.assertRaises(SystemExit) as ctx:
+                batch_kb.main(["release", "--work-root", str(work), "--from-selection"])
+            self.assertIn("当前批次的 publish-selection.csv", str(ctx.exception))
+
+            # Explicit `--projects P-001` without `--batch` must also be rejected when P-001 belongs to Batch 1.
+            with self.assertRaises(SystemExit) as ctx2:
+                batch_kb.main(["release", "--work-root", str(work), "--projects", "P-001"])
+            self.assertIn("不在当前批次", str(ctx2.exception))
+
+            # Generate Batch 2's report so Batch 2 gets its own shared archive directory.
+            self.assertEqual(batch_kb.main(["report", "--work-root", str(work)]), 0)
+            cfg_now = batch_kb.load_config(work)
+            b1_dir = cfg_now["batch_archive_map"][b1]
+            b2_dir = cfg_now["batch_archive_map"][b2]
+            self.assertNotEqual(b1_dir, b2_dir)
+
+            # Re-running `report --batch <b1>` updates Batch 1's own archive folder, NOT Batch 2's!
+            self.assertEqual(batch_kb.main(["report", "--work-root", str(work), "--batch", b1]), 0)
+            b1_shared_json = json.loads((shared / "03_批量建库记录" / b1_dir / batch_kb.REPORT_JSON).read_text(encoding="utf-8"))
+            b2_shared_json = json.loads((shared / "03_批量建库记录" / b2_dir / batch_kb.REPORT_JSON).read_text(encoding="utf-8"))
+            self.assertEqual([r["项目ID"] for r in b1_shared_json["projects"]], ["P-001"])
+            self.assertEqual([r["项目ID"] for r in b2_shared_json["projects"]], ["P-002"])
 
 
 if __name__ == "__main__":

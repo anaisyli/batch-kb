@@ -272,7 +272,7 @@ function renderKpis() {{
   }}
   const cap = PAYLOAD.caps.max_reducto_pages_per_batch || 500;
   const overCap = reducto > cap;
-  const aiKpi = aiPages > 0 ? `<div class="kpi"><div class="lbl">AI 自处理页数（不传云端）</div><div class="val">${{aiPages}} 页</div></div>` : '';
+  const aiKpi = aiPages > 0 ? `<div class="kpi"><div class="lbl">AI 自处理页数（看图页发当前 AI 服务）</div><div class="val">${{aiPages}} 页</div></div>` : '';
   document.getElementById('kpis').innerHTML = `
     <div class="kpi"><div class="lbl">本次开跑项目</div><div class="val">${{active}} / ${{PAYLOAD.projects.length}}</div></div>
     <div class="kpi"><div class="lbl">免费 MinerU 总页数</div><div class="val">${{mineru}} 页</div></div>
@@ -320,7 +320,7 @@ function renderProjects() {{
     const aiBadge = (p.ai_pages || 0) > 0 && !st.fallback_mineru
       ? `<span class="badge">AI 自处理 ${{p.ai_pages}} 页</span>` : '';
     const aiNote = !p.reducto_ok && (p.ai_pages || 0) > 0 && !st.fallback_mineru
-      ? '<div style="margin-top:6px;font-size:12px;color:#0369a1;">ℹ 本机未配 Reducto API，画册/PPT 默认由 AI 自己处理（0 付费页）；如需改用免费 MinerU 可勾选上方选项。</div>'
+      ? '<div style="margin-top:6px;font-size:12px;color:#0369a1;">ℹ 本机未配 Reducto API，画册/PPT 默认由 AI 自己处理（0 付费页，不调用 MinerU/Reducto；看图页会发给当前使用的 AI 服务，只有使用本地模型时才完全留在本机）；如需改用免费 MinerU 可勾选上方选项。</div>'
       : '';
     const wi = p.website_info || {{}};
     const candUrl = wi.candidate_url || '';

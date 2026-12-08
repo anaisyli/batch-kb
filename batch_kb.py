@@ -828,8 +828,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         )
 
     tasks = load_tasks(work)
+    disk_cfg_existing = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    used_batches = {r.get("批次") for r in tasks.values()} | set((disk_cfg_existing.get("batch_archive_map") or {}).keys())
+    if disk_cfg_existing.get("current_batch"):
+        used_batches.add(str(disk_cfg_existing["current_batch"]))
     batch_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    used_batches = {r.get("批次") for r in tasks.values()}
     if batch_id in used_batches:
         batch_id = next(f"{batch_id}-{n}" for n in range(2, 10_000) if f"{batch_id}-{n}" not in used_batches)
     added = 0
@@ -996,7 +999,22 @@ def cmd_estimate(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str,
     return 0
 
 
-def _collect_stage1_summary(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pids: list[str]) -> list[dict[str, Any]]:
+def _batch_reports_dir(cfg: dict[str, Any], batch_id: str = "") -> Path:
+    """Return the per-batch local reports directory when batch_id is given, else work/reports."""
+    reports = Path(cfg["work_root"]) / "reports"
+    bid = (batch_id or "").strip()
+    if bid:
+        return reports / "batches" / safe_folder_name(bid)
+    return reports
+
+
+def _collect_stage1_summary(
+    cfg: dict[str, Any],
+    tasks: dict[str, dict[str, str]],
+    pids: list[str],
+    *,
+    batch_id: str = "",
+) -> list[dict[str, Any]]:
     work = Path(cfg["work_root"])
     rows_for_html: list[dict[str, Any]] = []
     md_rows: list[dict[str, Any]] = []
@@ -1065,23 +1083,30 @@ def _collect_stage1_summary(cfg: dict[str, Any], tasks: dict[str, dict[str, str]
     if md_rows:
         reports = work / "reports"
         reports.mkdir(parents=True, exist_ok=True)
-        with (reports / SUMMARY_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(md_rows[0]))
-            w.writeheader()
-            w.writerows(md_rows)
+        bid = (batch_id or "").strip() or str(cfg.get("current_batch") or "").strip()
+        batch_dir = _batch_reports_dir(cfg, bid)
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        targets = [batch_dir] if batch_dir == reports else [batch_dir, reports]
+        for out_dir in targets:
+            with (out_dir / SUMMARY_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(md_rows[0]))
+                w.writeheader()
+                w.writerows(md_rows)
         tot_m = sum(r["MinerU页"] for r in md_rows)
         tot_r = sum(r["Reducto页"] for r in md_rows)
         tot_ai = sum(r["AI自处理页"] for r in md_rows)
         lines = [
             f"# 阶段 1 汇总确认总表（{now()}）", "",
             f"- 共 **{len(md_rows)}** 个项目完成预检：MinerU 合计 **{tot_m}** 页，Reducto 合计 **{tot_r}** 页，AI 自己处理合计 **{tot_ai}** 页。",
-            f"- 已生成离线勾选网页：`{reports / CONFIRM_HTML}`（双击打开勾选后导出 `batch-approval.json` 再跑 `build`）。", "",
+            f"- 已生成离线勾选网页：`{batch_dir / CONFIRM_HTML}`（双击打开勾选后导出 `batch-approval.json` 再跑 `build`）。", "",
             "| " + " | ".join(md_rows[0]) + " |",
             "|" + " --- |" * len(md_rows[0]),
         ]
         for r in md_rows:
             lines.append("| " + " | ".join(str(r[k]).replace("|", "/") for k in md_rows[0]) + " |")
-        (reports / SUMMARY_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        summary_md_text = "\n".join(lines) + "\n"
+        for out_dir in targets:
+            (out_dir / SUMMARY_MD).write_text(summary_md_text, encoding="utf-8")
 
         total_d_groups = sum(len(p["d_groups"]) for p in rows_for_html)
         if getattr(cfg, "__getitem__", None) is not None and (len(rows_for_html) >= 1 or total_d_groups > 0):
@@ -1089,7 +1114,8 @@ def _collect_stage1_summary(cfg: dict[str, Any], tasks: dict[str, dict[str, str]
                 "max_reducto_pages_per_batch": int(cfg.get("max_reducto_pages_per_batch", 500)),
                 "max_reducto_pages_per_project": int(cfg.get("max_reducto_pages_per_project", 200)),
             }
-            build_batch_confirm_html(rows_for_html, work / "reports" / CONFIRM_HTML, caps)
+            for out_dir in targets:
+                build_batch_confirm_html(rows_for_html, out_dir / CONFIRM_HTML, caps)
     return rows_for_html
 
 
@@ -1152,6 +1178,7 @@ def _sync_reports_to_shared(
     submitter: str = "",
     approval_file: Path | None = None,
     storage_profile_path: str = "",
+    batch_id: str = "",
 ) -> Path | None:
     """Copy batch-level webpages, approvals, and reports to <shared_root>/03_批量建库记录/<batch>/."""
     if DRY_RUN:
@@ -1163,7 +1190,15 @@ def _sync_reports_to_shared(
     if not root:
         return None
 
-    batch_name = str(cfg.get("batch_archive_name") or "").strip()
+    bid = (batch_id or "").strip() or str(cfg.get("current_batch") or "").strip()
+    archive_map = dict(cfg.get("batch_archive_map") or {})
+    if bid and bid in archive_map:
+        batch_name = str(archive_map[bid]).strip()
+    elif not bid:
+        batch_name = str(cfg.get("batch_archive_name") or "").strip()
+    else:
+        batch_name = ""
+
     if not batch_name:
         tag = safe_folder_name(submitter if submitter and submitter != "optimizer" else work.name)
         base_name = f"{datetime.now():%Y-%m-%d_%H%M%S}_{tag}"
@@ -1173,19 +1208,29 @@ def _sync_reports_to_shared(
             candidate = f"{base_name}_{idx}"
             idx += 1
         batch_name = candidate
-        cfg["batch_archive_name"] = batch_name
+        if bid:
+            archive_map[bid] = batch_name
+            cfg["batch_archive_map"] = archive_map
+        if not bid or bid == str(cfg.get("current_batch") or "").strip():
+            cfg["batch_archive_name"] = batch_name
         cfg_path = work / CONFIG_NAME
         if cfg_path.is_file():
             disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            disk_cfg["batch_archive_name"] = batch_name
+            if bid:
+                disk_map = dict(disk_cfg.get("batch_archive_map") or {})
+                disk_map[bid] = batch_name
+                disk_cfg["batch_archive_map"] = disk_map
+            if not bid or bid == str(disk_cfg.get("current_batch") or "").strip():
+                disk_cfg["batch_archive_name"] = batch_name
             cfg_path.write_text(json.dumps(disk_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     dst = root / batch_name
     dst.mkdir(parents=True, exist_ok=True)
     reports = work / "reports"
+    batch_dir = _batch_reports_dir(cfg, bid)
     copied = 0
     for fname in (CONFIRM_HTML, SUMMARY_MD, SUMMARY_CSV, REPORT_MD, REPORT_CSV, REPORT_JSON, PUBLISH_CSV, RELEASE_LOG):
-        src = reports / fname
+        src = (batch_dir / fname) if (batch_dir / fname).is_file() else (reports / fname)
         if src.is_file():
             shutil.copy2(long_path(src), long_path(dst / fname))
             copied += 1
@@ -1198,13 +1243,14 @@ def _sync_reports_to_shared(
 
 
 def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]], *, do_plan: bool = True) -> int:
-    pids = selected_pids(tasks, args.only, getattr(args, "batch_id", ""))
+    batch_arg = getattr(args, "batch_id", "")
+    pids = selected_pids(tasks, args.only, batch_arg)
     submitter = getattr(args, "submitted_by", "") or "optimizer"
     workers = args.workers or int(cfg.get("workers", 1))
     run_pool(pids, lambda pid: _prep_one(cfg, tasks, pid, submitter, do_plan), workers)
     if do_plan and not DRY_RUN:
-        _collect_stage1_summary(cfg, tasks, pids)
-        _sync_reports_to_shared(cfg, submitter=submitter)
+        _collect_stage1_summary(cfg, tasks, pids, batch_id=batch_arg)
+        _sync_reports_to_shared(cfg, submitter=submitter, batch_id=batch_arg)
     return 0
 
 
@@ -1413,7 +1459,12 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
         cmd_report(args, cfg, tasks)
         ap_path = Path(args.approval).resolve() if getattr(args, "approval", "") else None
         if ap_path and ap_path.is_file():
-            _sync_reports_to_shared(cfg, approval_file=ap_path, storage_profile_path=getattr(args, "storage_profile", ""))
+            _sync_reports_to_shared(
+                cfg,
+                approval_file=ap_path,
+                storage_profile_path=getattr(args, "storage_profile", ""),
+                batch_id=getattr(args, "batch_id", ""),
+            )
     return 0
 
 
@@ -1534,15 +1585,21 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
             "发布": "是" if released else "",
         })
 
+    batch_arg = getattr(args, "batch_id", "")
+    batch_dir = _batch_reports_dir(cfg, batch_arg)
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    targets = [batch_dir] if batch_dir == reports else [batch_dir, reports]
+
     if rows:
-        with (reports / REPORT_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
-            w.writeheader()
-            w.writerows(rows)
-        with (reports / PUBLISH_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(sel_rows[0]))
-            w.writeheader()
-            w.writerows(sel_rows)
+        for out_dir in targets:
+            with (out_dir / REPORT_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                w.writeheader()
+                w.writerows(rows)
+            with (out_dir / PUBLISH_CSV).open("w", encoding="utf-8-sig", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(sel_rows[0]))
+                w.writeheader()
+                w.writerows(sel_rows)
 
     published_cnt = sum(1 for r in rows if r["结果判断"].startswith("✅"))
     local_ready_cnt = sum(1 for r in rows if r["结果判断"].startswith(("🟢", "🟡")))
@@ -1557,10 +1614,13 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
     if rows:
         lines += ["| " + " | ".join(rows[0]) + " |", "|" + " --- |" * len(rows[0])]
         lines += ["| " + " | ".join(str(r[k]).replace("|", "/") for k in rows[0]) + " |" for r in rows]
-    (reports / REPORT_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (reports / REPORT_JSON).write_text(json.dumps({"generated_at": now(), "projects": rows}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"已生成批量建库报告：{reports / REPORT_MD}\n发布选择表：{reports / PUBLISH_CSV}")
-    _sync_reports_to_shared(cfg, storage_profile_path=getattr(args, "storage_profile", ""))
+    report_md_text = "\n".join(lines) + "\n"
+    report_json_text = json.dumps({"generated_at": now(), "batch_id": batch_arg, "projects": rows}, ensure_ascii=False, indent=2) + "\n"
+    for out_dir in targets:
+        (out_dir / REPORT_MD).write_text(report_md_text, encoding="utf-8")
+        (out_dir / REPORT_JSON).write_text(report_json_text, encoding="utf-8")
+    print(f"已生成批量建库报告：{batch_dir / REPORT_MD}\n发布选择表：{batch_dir / PUBLISH_CSV}")
+    _sync_reports_to_shared(cfg, storage_profile_path=getattr(args, "storage_profile", ""), batch_id=batch_arg)
     return 0
 
 
@@ -1910,22 +1970,32 @@ def cmd_release(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, 
     if not profile.shared_vault_root or not profile.shared_package_root:
         raise SystemExit(f"请先在 {profile_path} 填写 shared_vault_root 和 shared_package_root。")
 
+    batch_arg = getattr(args, "batch_id", "")
+    allowed_pids = set(selected_pids(tasks, set(), batch_arg, include_skipped=False))
     chosen_pids = set(args.only)
+    if chosen_pids and batch_arg:
+        outside = sorted(chosen_pids - allowed_pids)
+        if outside:
+            raise SystemExit(
+                f"项目 {', '.join(outside)} 不在当前批次 {batch_arg} 中；如需发布其他批次，请加 --batch <批次号> 或 --batch all。"
+            )
+
     if getattr(args, "from_selection", False) or not chosen_pids:
-        sel_csv = work / "reports" / PUBLISH_CSV
+        sel_csv = _batch_reports_dir(cfg, batch_arg) / PUBLISH_CSV
         if sel_csv.is_file() and not chosen_pids:
             with sel_csv.open(encoding="utf-8-sig", newline="") as fh:
                 for row in csv.DictReader(fh):
-                    if (row.get("发布") or "").strip() == "是" and row.get("项目ID"):
-                        chosen_pids.add(row["项目ID"].strip())
+                    pid_val = (row.get("项目ID") or "").strip()
+                    if (row.get("发布") or "").strip() == "是" and pid_val and pid_val in allowed_pids:
+                        chosen_pids.add(pid_val)
     if not chosen_pids:
-        raise SystemExit("请用 --projects P-001,P-002 指定要发布的项目，或在 publish-selection.csv 的「发布」列填「是」。")
+        raise SystemExit("请用 --projects P-001,P-002 指定要发布的项目，或在当前批次的 publish-selection.csv 的「发布」列填「是」。")
 
     force_merge = bool(getattr(args, "force_merge", False))
     for pid in sorted(chosen_pids):
         _release_one(cfg, tasks, pid, profile, force_merge=force_merge)
     if not DRY_RUN:
-        _sync_reports_to_shared(cfg, storage_profile_path=getattr(args, "storage_profile", ""))
+        _sync_reports_to_shared(cfg, storage_profile_path=getattr(args, "storage_profile", ""), batch_id=batch_arg)
     return 0
 
 
