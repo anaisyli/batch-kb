@@ -899,7 +899,196 @@ class SafetyFixTests(unittest.TestCase):
                 self.assertIn("合并发布到已有共享库失败", str(ctx.exception))
 
             self.assertTrue(withdrawn_file.is_file())
-            self.assertTrue((shared_pkg / "A-原文保留" / "new.pdf").is_file())
+            # Nothing from the failed release stays on the share.
+            self.assertFalse((shared_pkg / "A-原文保留" / "new.pdf").exists())
+            self.assertFalse(any(p.name.startswith(".bak_") for p in shared_pkg.parent.iterdir()))
+
+    def test_cleanup_refuses_junctioned_project_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            outside = root / "outside"
+            (outside / "run").mkdir(parents=True)
+            (outside / "run" / "keep.txt").write_text("outside data", encoding="utf-8")
+            (work / "projects").mkdir(parents=True)
+            proj_link = work / "projects" / "P-001"
+            try:
+                if os.name == "nt":
+                    proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(proj_link), str(outside)],
+                                          capture_output=True)
+                    if proc.returncode != 0:
+                        self.skipTest("mklink /J unavailable")
+                else:
+                    os.symlink(outside, proj_link)
+                with self.assertRaises(SystemExit) as ctx:
+                    batch_kb._cleanup_project({"work_root": str(work)}, "P-001")
+                self.assertIn("junction", str(ctx.exception))
+                self.assertEqual((outside / "run" / "keep.txt").read_text(encoding="utf-8"), "outside data")
+            finally:
+                if os.path.lexists(proj_link):
+                    try:
+                        os.rmdir(proj_link)
+                    except OSError:
+                        os.unlink(proj_link)
+
+    def test_each_init_is_its_own_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            raws = {}
+            for pid in ("P-001", "P-002"):
+                raws[pid] = root / pid
+                raws[pid].mkdir()
+                (raws[pid] / "a.txt").write_text(pid, encoding="utf-8")
+            c1 = write_csv(root / "b1.csv", [["P-001", "甲公司", "", "张三", str(raws["P-001"]), "极速版"]])
+            c2 = write_csv(root / "b2.csv", [["P-002", "乙公司", "", "张三", str(raws["P-002"]), "极速版"]])
+
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1)]), 0)
+            first = batch_kb.load_config(work)["current_batch"]
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c2)]), 0)
+            second = batch_kb.load_config(work)["current_batch"]
+            self.assertNotEqual(first, second)
+            tasks = batch_kb.load_tasks(work)
+            self.assertEqual(batch_kb.selected_pids(tasks, set(), second), ["P-002"])
+            self.assertEqual(batch_kb.selected_pids(tasks, set(), first), ["P-001"])
+            self.assertEqual(batch_kb.selected_pids(tasks, set(), ""), ["P-001", "P-002"])
+            with self.assertRaises(SystemExit):
+                batch_kb.main(["status", "--work-root", str(work), "--batch", "no-such-batch"])
+
+            # Re-importing to resume moves a project into the new batch, unless it is already published.
+            batch_kb.update_task(work, tasks, "P-002", 状态="已发布共享")
+            both = write_csv(root / "b3.csv", [
+                ["P-001", "甲公司", "", "张三", str(raws["P-001"]), "极速版"],
+                ["P-002", "乙公司", "", "张三", str(raws["P-002"]), "极速版"],
+            ])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(both)]), 0)
+            third = batch_kb.load_config(work)["current_batch"]
+            self.assertEqual(batch_kb.selected_pids(batch_kb.load_tasks(work), set(), third), ["P-001"])
+
+    def _release_fixture(self, root: Path) -> tuple[dict, dict, object, Path, Path]:
+        work, shared, raw = root / "work", root / "shared", root / "raw"
+        raw.mkdir()
+        c1 = write_csv(root / "p.csv", [["P-001", "甲公司", "", "优化师A", str(raw), "极速版"]])
+        batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1),
+                       "--skills-dir", str(SKILLS_ROOT), "--shared-root", str(shared)])
+        cfg = batch_kb.load_config(work)
+        p = batch_kb.proj_paths(cfg, "P-001")
+        (p["package"] / "A-原文保留").mkdir(parents=True)
+        (p["package"] / "A-原文保留" / "same.pdf").write_text("NEW content", encoding="utf-8")
+        (p["package"] / "A-原文保留" / "added.pdf").write_text("added", encoding="utf-8")
+        (p["run"] / batch_kb.BUILD_DIR).mkdir(parents=True)
+        local_vault = Path(cfg["staged_vault_root"]) / "P-001_甲公司知识库"
+        (local_vault / "05_数据与审核" / "50_运行记录").mkdir(parents=True)
+        (local_vault / batch_kb.RECEIPT_REL).write_text(
+            json.dumps({"build_id": "b-2", "published_at": "2026-12-08T10:00:00"}), encoding="utf-8")
+        (local_vault / "page.md").write_text("new page", encoding="utf-8")
+        profile = storage_utils.load_storage_profile(Path(cfg["storage_profile"]))
+        return cfg, batch_kb.load_tasks(work), profile, Path(profile.shared_vault_root), Path(profile.shared_package_root)
+
+    def test_first_release_failure_leaves_no_half_published_folders(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, tasks, profile, vault_root, pkg_root = self._release_fixture(Path(tmp))
+
+            def fail_relink(cmd, **_kwargs):
+                code = 1 if any("kb_relink.py" in str(x) for x in cmd) else 0
+                return subprocess.CompletedProcess(cmd, code, stdout="", stderr="模拟中断")
+
+            with mock.patch.object(batch_kb, "kb_stage", return_value={"stage": "done"}), \
+                 mock.patch.object(batch_kb, "_check_vault_links", return_value=(0, 0)), \
+                 mock.patch.object(batch_kb.subprocess, "run", side_effect=fail_relink):
+                with self.assertRaises(SystemExit):
+                    batch_kb._release_one(cfg, tasks, "P-001", profile)
+            self.assertEqual(list(vault_root.iterdir()), [])
+            self.assertEqual(list(pkg_root.iterdir()), [])
+
+            # A leftover folder without any receipt is refused instead of being merged into.
+            (vault_root / "P-001_甲公司知识库" / "junk").mkdir(parents=True)
+            with mock.patch.object(batch_kb, "kb_stage", return_value={"stage": "done"}), \
+                 mock.patch.object(batch_kb, "_check_vault_links", return_value=(0, 0)):
+                with self.assertRaises(SystemExit) as ctx:
+                    batch_kb._release_one(cfg, tasks, "P-001", profile)
+            self.assertIn("半成品", str(ctx.exception))
+
+    def test_first_release_failure_restores_preexisting_package_and_aliases(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, tasks, profile, vault_root, pkg_root = self._release_fixture(Path(tmp))
+            pkg = pkg_root / "P-001_甲公司_初筛包"
+            (pkg / "A-原文保留").mkdir(parents=True)
+            (pkg / "A-原文保留" / "same.pdf").write_text("OLD content", encoding="utf-8")
+            alias_dir = pkg / "审计记录" / "按知识库名字"
+            alias_dir.mkdir(parents=True)
+            (alias_dir / "旧快捷.pdf").write_text("old alias", encoding="utf-8")
+
+            def relink_makes_alias_then_fails(cmd, **_kwargs):
+                if any("kb_relink.py" in str(x) for x in cmd):
+                    (alias_dir / "新快捷.pdf").write_text("new alias", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="模拟中断")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(batch_kb, "kb_stage", return_value={"stage": "done"}), \
+                 mock.patch.object(batch_kb, "_check_vault_links", return_value=(0, 0)), \
+                 mock.patch.object(batch_kb.subprocess, "run", side_effect=relink_makes_alias_then_fails):
+                with self.assertRaises(SystemExit):
+                    batch_kb._release_one(cfg, tasks, "P-001", profile)
+            self.assertEqual((pkg / "A-原文保留" / "same.pdf").read_text(encoding="utf-8"), "OLD content")
+            self.assertFalse((pkg / "A-原文保留" / "added.pdf").exists())
+            self.assertEqual(sorted(f.name for f in alias_dir.iterdir()), ["旧快捷.pdf"])
+            self.assertEqual(list(vault_root.iterdir()), [])
+            self.assertEqual(sorted(p.name for p in pkg_root.iterdir()), ["P-001_甲公司_初筛包"])
+
+    def test_existing_release_failure_follows_single_project_update_rule(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, tasks, profile, vault_root, pkg_root = self._release_fixture(Path(tmp))
+            shared_vault = vault_root / "P-001_甲公司知识库"
+            (shared_vault / "05_数据与审核" / "50_运行记录").mkdir(parents=True)
+            receipt = shared_vault / batch_kb.RECEIPT_REL
+            receipt.write_text(json.dumps({"build_id": "b-1", "published_at": "2026-12-07T10:00:00"}), encoding="utf-8")
+            (shared_vault / "page.md").write_text("old page", encoding="utf-8")
+            shared_pkg = pkg_root / "P-001_甲公司_初筛包" / "A-原文保留"
+            shared_pkg.mkdir(parents=True)
+            (shared_pkg / "same.pdf").write_text("OLD content", encoding="utf-8")
+            (shared_pkg / "withdrawn.pdf").write_text("withdrawn", encoding="utf-8")
+            lock_seen_by_publish: list[bool] = []
+            publish_ok = {"value": False}
+
+            def run(cmd, **_kwargs):
+                if any("publish_vault.py" in str(x) for x in cmd):
+                    lock_seen_by_publish.append((shared_vault / "05_数据与审核/70_构建状态/.vault.lock").exists())
+                    if not publish_ok["value"]:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="模拟发布失败")
+                    (shared_vault / "page.md").write_text("new page", encoding="utf-8")
+                    receipt.write_text(json.dumps({"build_id": "b-2", "published_at": "2026-12-08T13:00:00"}), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="模拟链接修复失败")
+
+            patches = (mock.patch.object(batch_kb, "kb_stage", return_value={"stage": "done"}),
+                       mock.patch.object(batch_kb, "_check_vault_links", return_value=(0, 0)),
+                       mock.patch.object(batch_kb.subprocess, "run", side_effect=run))
+            with patches[0], patches[1], patches[2]:
+                # 1) publish_vault.py fails: the shared package is not touched at all.
+                with self.assertRaises(SystemExit):
+                    batch_kb._release_one(cfg, tasks, "P-001", profile)
+                self.assertEqual((shared_pkg / "same.pdf").read_text(encoding="utf-8"), "OLD content")
+                self.assertFalse((shared_pkg / "added.pdf").exists())
+
+                # 2) publish succeeds, relink fails: vault and package are the new version; withdrawn files stay.
+                publish_ok["value"] = True
+                with self.assertRaises(SystemExit) as ctx:
+                    batch_kb._release_one(cfg, tasks, "P-001", profile)
+                self.assertIn("链接修复失败", str(ctx.exception))
+                self.assertEqual((shared_pkg / "same.pdf").read_text(encoding="utf-8"), "NEW content")
+                self.assertTrue((shared_pkg / "added.pdf").is_file())
+                self.assertTrue((shared_pkg / "withdrawn.pdf").is_file())
+
+                # 3) A rerun of the same build is not blocked by the newer published_at it left behind.
+                with self.assertRaises(SystemExit) as ctx:
+                    batch_kb._release_one(cfg, tasks, "P-001", profile)
+                self.assertIn("链接修复失败", str(ctx.exception))
+            self.assertEqual(lock_seen_by_publish, [False, False, False])  # publish_vault.py can take the lock
+            self.assertFalse(any(p.name.startswith(".bak_") for p in pkg_root.iterdir()))
 
     def test_confirm_page_shows_ai_fallback_when_reducto_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -916,6 +1105,58 @@ class SafetyFixTests(unittest.TestCase):
             self.assertIn("AI 自处理", html_text)
             self.assertIn("本机未配 Reducto API", html_text)
             self.assertIn('"reducto_pages": 0', html_text)
+
+    def test_website_candidate_discovery_confirm_and_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            raw = root / "raw"
+            raw.mkdir()
+            c1 = write_csv(root / "p.csv", [["P-001", "甲公司", "", "优化师A", str(raw), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1), "--skills-dir", str(SKILLS_ROOT)]), 0)
+            cfg = batch_kb.load_config(work)
+            tasks = batch_kb.load_tasks(work)
+            p = batch_kb.proj_paths(cfg, "P-001")
+            (p["run"] / batch_kb.BUILD_DIR).mkdir(parents=True)
+            (p["run"] / batch_kb.BUILD_DIR / "stage1-plan.json").write_text('{"summary": {"reducto_pages": 0}}', encoding="utf-8")
+            (p["run"] / "kb-config.json").write_text(json.dumps({"project_id": "P-001", "company": "甲公司", "websites": []}, ensure_ascii=False), encoding="utf-8")
+            p["card"].write_text("# 确认卡\n", encoding="utf-8")
+
+            # Candidate found by web search only (not verified in materials) -> defaults to skip in HTML.
+            (p["run"] / batch_kb.BUILD_DIR / batch_kb.WEBSITE_CANDIDATE).write_text(
+                json.dumps({
+                    "candidate_url": "example-candidate.com",
+                    "source": "web_search",
+                    "evidence": "仅网上搜到，资料未佐证",
+                    "verified_in_materials": False,
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rows = batch_kb._collect_stage1_summary(cfg, tasks, ["P-001"])
+            self.assertEqual(rows[0]["website_info"]["candidate_url"], "https://example-candidate.com")
+            self.assertFalse(rows[0]["website_info"]["verified_in_materials"])
+            html_text = (work / "reports" / batch_kb.CONFIRM_HTML).read_text(encoding="utf-8")
+            self.assertIn("https://example-candidate.com", html_text)
+            self.assertIn("仅网上搜索，资料无佐证", html_text)
+            self.assertIn("改成别的网址", html_text)
+
+            # Applying confirmed website syncs tasks.csv and run/kb-config.json.
+            batch_kb._apply_confirmed_website(
+                work, tasks, "P-001", p,
+                {"website_action": "custom", "website_url": "www.confirmed-client.com"},
+            )
+            self.assertEqual(batch_kb.load_tasks(work)["P-001"]["官网"], "https://www.confirmed-client.com")
+            kb_cfg = json.loads((p["run"] / "kb-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(kb_cfg["websites"], [{"url": "https://www.confirmed-client.com", "role": "primary"}])
+
+            # Selecting skip clears website in tasks.csv and kb-config.json.
+            batch_kb._apply_confirmed_website(
+                work, tasks, "P-001", p,
+                {"website_action": "skip", "website_url": ""},
+            )
+            self.assertEqual(batch_kb.load_tasks(work)["P-001"]["官网"], "")
+            kb_cfg = json.loads((p["run"] / "kb-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(kb_cfg["websites"], [])
 
 
 if __name__ == "__main__":

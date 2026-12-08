@@ -201,6 +201,13 @@ def build_batch_confirm_html(
   .d-top {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }}
   .d-title {{ font-weight: 600; font-size: 13px; }}
   .d-note {{ font-size: 12px; color: var(--muted); margin-top: 3px; }}
+  .site-box {{ border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 10px; background: #f8fafc; font-size: 13px; }}
+  .site-head {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }}
+  .site-tag {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
+  .site-tag.ok {{ background: #ecfdf5; color: #047857; }}
+  .site-tag.warn {{ background: var(--warn-bg); color: var(--warn); }}
+  .site-tag.none {{ background: #f3f4f6; color: var(--muted); }}
+  .site-custom {{ margin-top: 6px; width: min(460px, 100%); }}
   .radios {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 13px; }}
   .radios label {{ display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }}
   details {{ margin-top: 6px; font-size: 12px; color: var(--muted); }}
@@ -236,9 +243,13 @@ function initState() {{
     for (const g of (p.d_groups || [])) {{
       dMap[g.group_id] = g.default_decision || 'keep';
     }}
+    const wi = p.website_info || {{}};
+    const hasVerifiedCandidate = !!(wi.candidate_url && (wi.verified_in_materials || wi.source === 'task_csv' || wi.source === 'package_file'));
     state[p.project_id] = {{
       mode: p.mode || '极速版',
       fallback_mineru: !!p.fallback_mineru,
+      website_action: hasVerifiedCandidate ? 'use_candidate' : 'skip',
+      website_custom: '',
       d_choices: dMap
     }};
   }}
@@ -311,6 +322,35 @@ function renderProjects() {{
     const aiNote = !p.reducto_ok && (p.ai_pages || 0) > 0 && !st.fallback_mineru
       ? '<div style="margin-top:6px;font-size:12px;color:#0369a1;">ℹ 本机未配 Reducto API，画册/PPT 默认由 AI 自己处理（0 付费页）；如需改用免费 MinerU 可勾选上方选项。</div>'
       : '';
+    const wi = p.website_info || {{}};
+    const candUrl = wi.candidate_url || '';
+    const siteTag = wi.source === 'task_csv'
+      ? '<span class="site-tag ok">来自项目表</span>'
+      : (candUrl && (wi.verified_in_materials || wi.source === 'package_file')
+          ? '<span class="site-tag ok">资料内找到，有佐证</span>'
+          : (candUrl ? '<span class="site-tag warn">仅网上搜索，资料无佐证（默认不抓）</span>'
+                     : '<span class="site-tag none">未找到候选官网</span>'));
+    const useCandidateRadio = candUrl
+      ? `<label><input type="radio" name="site_${{p.project_id}}" value="use_candidate" ${{st.website_action === 'use_candidate' ? 'checked' : ''}} onchange="setSiteAction('${{p.project_id}}','use_candidate')"> 用这个（${{esc(candUrl)}}）</label>`
+      : '';
+    const customInput = st.website_action === 'custom'
+      ? `<div><input type="text" class="site-custom" placeholder="请输入要抓取的官网网址，如 https://www.example.com" value="${{esc(st.website_custom)}}" oninput="setSiteCustom('${{p.project_id}}', this.value)" /></div>`
+      : '';
+    const siteHtml = `
+      <div class="site-box">
+        <div class="site-head">
+          <strong>项目官网：</strong>${{siteTag}}
+          <span style="color:#4b5563;">${{candUrl ? esc(candUrl) : '无候选网址'}}</span>
+        </div>
+        ${{wi.evidence ? `<div class="d-note" style="margin-bottom:6px;">依据：${{esc(wi.evidence)}}</div>` : ''}}
+        <div class="radios">
+          ${{useCandidateRadio}}
+          <label><input type="radio" name="site_${{p.project_id}}" value="custom" ${{st.website_action === 'custom' ? 'checked' : ''}} onchange="setSiteAction('${{p.project_id}}','custom')"> 改成别的网址</label>
+          <label><input type="radio" name="site_${{p.project_id}}" value="skip" ${{st.website_action === 'skip' ? 'checked' : ''}} onchange="setSiteAction('${{p.project_id}}','skip')"> 不抓官网</label>
+        </div>
+        ${{customInput}}
+      </div>
+    `;
     return `
       <div class="proj">
         <div class="proj-head">
@@ -334,6 +374,7 @@ function renderProjects() {{
           <label><input type="checkbox" ${{st.fallback_mineru ? 'checked' : ''}} onchange="setFallback('${{p.project_id}}', this.checked)" /> 画册/PPT 改用免费 MinerU（省去付费页数）</label>
         </div>
         ${{aiNote}}
+        ${{siteHtml}}
         ${{dHtml}}
       </div>
     `;
@@ -343,6 +384,8 @@ function renderProjects() {{
 
 function setMode(pid, val) {{ state[pid].mode = val; renderKpis(); }}
 function setFallback(pid, val) {{ state[pid].fallback_mineru = !!val; renderProjects(); }}
+function setSiteAction(pid, val) {{ state[pid].website_action = val; renderProjects(); }}
+function setSiteCustom(pid, val) {{ state[pid].website_custom = val; }}
 function setD(pid, gid, val) {{ state[pid].d_choices[gid] = val; }}
 
 function applyAllRecommended() {{
@@ -369,6 +412,16 @@ function exportApproval() {{
   for (const p of PAYLOAD.projects) {{
     const st = state[p.project_id];
     if (st.mode === '跳过') continue;
+    let siteUrl = '';
+    if (st.website_action === 'use_candidate') {{
+      siteUrl = (p.website_info && p.website_info.candidate_url) || '';
+    }} else if (st.website_action === 'custom') {{
+      siteUrl = (st.website_custom || '').trim();
+      if (!siteUrl) {{
+        alert(`项目 ${{p.project_id}} 选择了「改成别的网址」，请填写官网网址或改选「不抓官网」！`);
+        return;
+      }}
+    }}
     approvedIds.push(p.project_id);
     const dFlat = [];
     for (const g of (p.d_groups || [])) {{
@@ -382,6 +435,8 @@ function exportApproval() {{
       plan_digest: p.plan_digest,
       mode: st.mode,
       fallback_mineru: st.fallback_mineru,
+      website_action: st.website_action || 'skip',
+      website_url: siteUrl,
       d_decisions: dFlat
     }};
   }}
