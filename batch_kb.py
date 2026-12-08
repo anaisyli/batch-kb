@@ -236,12 +236,77 @@ def check_pid(pid: str) -> str:
     return pid
 
 
-def safe_rmtree(folder: Path, root: Path) -> None:
-    """Delete folder only when it really sits inside root (never root itself or anything outside)."""
-    target, base = Path(folder).resolve(), Path(root).resolve()
-    if target == base or not target.is_relative_to(base):
-        raise SystemExit(f"拒绝删除 {target}：不在 {base} 之内。")
+def _is_link_or_reparse(path: Path) -> bool:
+    """Detect symlinks, Windows junctions, or reparse points without following them."""
+    s = str(path)
+    if path.is_symlink() or os.path.islink(s):
+        return True
+    if os.name == "nt":
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction) and isjunction(s):
+            return True
+        try:
+            st = os.lstat(long_path(path))
+            if getattr(st, "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def safe_rmtree(folder: Path, root: Path, *, allowed_names: set[str] | None = None) -> None:
+    """Delete folder only when it is a real direct child directory inside root (never links/junctions)."""
+    folder_p = Path(folder)
+    if _is_link_or_reparse(folder_p):
+        raise SystemExit(f"拒绝删除 {folder_p}：检测到符号链接或目录联接（junction），禁止沿链接删除。")
+    if allowed_names is not None and folder_p.name not in allowed_names:
+        raise SystemExit(f"拒绝删除 {folder_p}：仅允许清理 {sorted(allowed_names)}。")
+    target, base = folder_p.resolve(), Path(root).resolve()
+    if (
+        target == base
+        or not target.is_relative_to(base)
+        or folder_p.parent.resolve() != base
+        or target != base / folder_p.name
+    ):
+        raise SystemExit(f"拒绝删除 {target}：不在 {base} 的直接子目录之内。")
     shutil.rmtree(long_path(target))
+
+
+def raw_dir_fingerprint(raw_dir: Path) -> str:
+    """Compute a lightweight deterministic fingerprint of raw files (relative path, size, mtime_ns)."""
+    h = hashlib.sha256()
+    root_s = long_path(raw_dir)
+    entries: list[str] = []
+    for root, dirnames, filenames in os.walk(root_s):
+        dirnames.sort()
+        filenames.sort()
+        root_p = Path(root.removeprefix("\\\\?\\"))
+        for fname in filenames:
+            fpath = root_p / fname
+            rel = fpath.relative_to(raw_dir).as_posix()
+            try:
+                st = os.stat(long_path(fpath))
+                entries.append(f"{rel}\t{st.st_size}\t{st.st_mtime_ns}")
+            except OSError:
+                entries.append(f"{rel}\tmissing")
+    h.update("\n".join(entries).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _load_project_state(p: dict[str, Path]) -> dict[str, Any]:
+    state_path = p["state"]
+    if not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_project_state(p: dict[str, Path], data: dict[str, Any]) -> None:
+    p["state"].parent.mkdir(parents=True, exist_ok=True)
+    p["state"].write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def proj_paths(cfg: dict[str, Any], pid: str) -> dict[str, Path]:
@@ -291,16 +356,21 @@ def run_json(cmd: list[str], timeout: int = 600) -> tuple[dict[str, Any] | None,
         return None, (proc.stderr or proc.stdout)[-400:].strip()
 
 
-def package_ok(cfg: dict[str, Any], pid: str, *, use_cache: bool = True) -> bool:
+def package_ok(cfg: dict[str, Any], pid: str, *, use_cache: bool = True, raw_dir: Path | None = None) -> bool:
     p = proj_paths(cfg, pid)
     manifest = p["package"] / "审计记录" / "package-manifest.json"
     if not manifest.is_file():
+        return False
+    cur_fp = raw_dir_fingerprint(raw_dir) if (raw_dir and raw_dir.is_dir()) else ""
+    state = _load_project_state(p)
+    if cur_fp and state.get("screened_raw_fingerprint") and state.get("screened_raw_fingerprint") != cur_fp:
         return False
     manifest_hash = sha256_file(manifest)
     if use_cache and p["verify_cache"].is_file():
         try:
             cached = json.loads(p["verify_cache"].read_text(encoding="utf-8"))
-            if cached.get("manifest_sha256") == manifest_hash and cached.get("verified") is True:
+            fp_ok = (not cur_fp) or (not cached.get("raw_fingerprint")) or (cached.get("raw_fingerprint") == cur_fp)
+            if fp_ok and cached.get("manifest_sha256") == manifest_hash and cached.get("verified") is True:
                 return True
         except (OSError, json.JSONDecodeError):
             pass
@@ -313,10 +383,17 @@ def package_ok(cfg: dict[str, Any], pid: str, *, use_cache: bool = True) -> bool
     data, _ = run_json(cmd)
     ok = bool(data and data.get("verified"))
     p["verify_cache"].parent.mkdir(parents=True, exist_ok=True)
+    cache_obj: dict[str, Any] = {"manifest_sha256": manifest_hash, "verified": ok, "checked_at": now()}
+    if cur_fp:
+        cache_obj["raw_fingerprint"] = cur_fp
     p["verify_cache"].write_text(
-        json.dumps({"manifest_sha256": manifest_hash, "verified": ok, "checked_at": now()}, ensure_ascii=False, indent=2),
+        json.dumps(cache_obj, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    if ok and cur_fp:
+        state["raw_fingerprint"] = cur_fp
+        state["screened_raw_fingerprint"] = cur_fp
+        _save_project_state(p, state)
     return ok
 
 
@@ -563,6 +640,7 @@ def build_prompt(
     else:
         head += "先运行 kb_next.py status 从磁盘接上进度，再继续推进直到发布到上面的本地知识库根目录。\n"
     return head + (
+        "若阶段 2 状态提示 `ai_missing`（例如无 Reducto Key 时画册/PPT 由 AI 自己处理），请运行 `ai_read.py export` 导出图片、AI 看图转写后运行 `ai_read.py collect`，再重跑 `run_pipeline.py --images all`。\n"
         "目标是本地发布完成（kb_next.py status 显示 done）。如上下文接近上限，请在阶段边界停下并回 continue，脚本会自动续跑下一轮。\n"
         + UNATTENDED
     )
@@ -676,6 +754,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     added = 0
     ignored: list[str] = []
     problems: list[str] = []
+    new_fps: list[tuple[str, str]] = []
 
     def same_place(a: str, b: str) -> bool:
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
@@ -689,10 +768,24 @@ def cmd_init(args: argparse.Namespace) -> int:
             # The same ID with other raw materials would silently resume the earlier batch's project.
             if not same_place(tasks[pid]["原始资料"], raw_dir):
                 problems.append(f"{pid} 已在这个工作区里，原始资料是 {tasks[pid]['原始资料']}，这次是 {raw_dir}")
+                return
+            raw_path = Path(raw_dir)
+            if raw_path.is_dir():
+                cur_fp = raw_dir_fingerprint(raw_path)
+                p_info = proj_paths({"work_root": str(work)}, pid)
+                state = _load_project_state(p_info)
+                prev_fp = str(state.get("raw_fingerprint") or state.get("screened_raw_fingerprint") or "")
+                if prev_fp and prev_fp != cur_fp:
+                    problems.append(
+                        f"{pid} 的原始资料目录 {raw_dir} 内容已变化，为防误用旧初筛包或旧建库结果，请换新项目编号或新工作区后重跑"
+                    )
             return
         tasks[pid] = {c: "" for c in COLUMNS} | fields | {
             "项目ID": pid, "原始资料": raw_dir, "跳过": fields.get("跳过") or "否", "状态": "待预估", "更新时间": now(),
         }
+        raw_path = Path(raw_dir)
+        if raw_path.is_dir():
+            new_fps.append((pid, raw_dir_fingerprint(raw_path)))
         added += 1
 
     if args.csv:
@@ -730,6 +823,20 @@ def cmd_init(args: argparse.Namespace) -> int:
         raise SystemExit("导入停止，任务清单没有改动：\n- " + "\n- ".join(problems)
                          + "\n同一个编号是另一家客户时，请换一个编号；要开新的一批，请换一个新的 --work-root。")
     save_tasks(work, tasks)
+    for pid, fp in new_fps:
+        p_info = proj_paths({"work_root": str(work)}, pid)
+        state = _load_project_state(p_info)
+        state["raw_fingerprint"] = fp
+        _save_project_state(p_info, state)
+    if cfg_path.is_file():
+        disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        new_raw_root = str(Path(args.raw_root).resolve()) if args.raw_root else ""
+        raw_root_changed = bool(new_raw_root and disk_cfg.get("raw_root") and not same_place(disk_cfg["raw_root"], new_raw_root))
+        if added > 0 or raw_root_changed:
+            disk_cfg.pop("batch_archive_name", None)
+            if new_raw_root:
+                disk_cfg["raw_root"] = new_raw_root
+            cfg_path.write_text(json.dumps(disk_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"已初始化工作区：{work}；新增 {added} 个项目，清单共 {len(tasks)} 个 -> {work / TASKS_NAME}")
     if ignored:
         print(f"已跳过非「P-001_公司名」格式的文件夹（如需纳入请用 --csv 导入）：{'、'.join(ignored[:15])}")
@@ -755,7 +862,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     disk = check_disk_space(work)
     check(not disk["low_space"], f"本机可用空间 {disk['free_gb']} GB（充足）", f"本机可用空间仅 {disk['free_gb']} GB（建议预留 20 GB 以上）")
     check(bool(os.environ.get("MINERU_API_TOKEN")), "MINERU_API_TOKEN 已配置", "未配置 MINERU_API_TOKEN")
-    print("  [提示] REDUCTO_API_KEY " + ("已配置" if os.environ.get("REDUCTO_API_KEY") else "未配置（确认页可勾选改用免费 MinerU）"))
+    print("  [提示] REDUCTO_API_KEY " + ("已配置" if os.environ.get("REDUCTO_API_KEY") else "未配置（画册/PPT 默认由 AI 自己处理，也可在确认页勾选改用免费 MinerU）"))
     tasks = load_tasks(work)
     missing = [pid for pid, r in tasks.items() if r["跳过"] != "是" and not (r["负责人"] and r["公司名"])]
     check(not missing, f"任务清单 {len(tasks)} 个项目必填项齐全", f"缺公司名或负责人：{'、'.join(missing[:20])}")
@@ -824,13 +931,17 @@ def _collect_stage1_summary(cfg: dict[str, Any], tasks: dict[str, dict[str, str]
         est = est_by_pid.get(pid, {})
         est_time = (f"{est['selected_minutes'][0]}–{est['selected_minutes'][1]} 分钟"
                     if est.get("selected_minutes") else "-")
+        reducto_ok = bool(plan_data.get("credentials", {}).get("reducto_ok"))
+        ai_files = s.get("ai_files", 0)
+        ai_pages = s.get("ai_pages", 0)
         md_rows.append({
             "项目ID": pid,
             "公司名": tasks[pid]["公司名"],
             "模式": tasks[pid]["模式"],
             "MinerU页": s.get("mineru_pages", 0),
             "Reducto页": s.get("reducto_pages", 0),
-            "页数待定": (s.get("mineru_unknown_pages") or 0) + (s.get("reducto_unknown_pages") or 0),
+            "AI自处理页": ai_pages,
+            "页数待定": (s.get("mineru_unknown_pages") or 0) + (s.get("reducto_unknown_pages") or 0) + (s.get("ai_unknown_pages") or 0),
             "D类组数": len(d_groups),
             "预计用时": est_time,
             "计划指纹": plan_digest[:12],
@@ -841,8 +952,11 @@ def _collect_stage1_summary(cfg: dict[str, Any], tasks: dict[str, dict[str, str]
             "company": tasks[pid]["公司名"],
             "mode": tasks[pid]["模式"],
             "fallback_mineru": False,
+            "reducto_ok": reducto_ok,
             "mineru_pages": s.get("mineru_pages", 0),
             "reducto_pages": s.get("reducto_pages", 0),
+            "ai_files": ai_files,
+            "ai_pages": ai_pages,
             "plan_digest": plan_digest,
             "estimate_time": est_time,
             "d_groups": d_groups,
@@ -857,9 +971,10 @@ def _collect_stage1_summary(cfg: dict[str, Any], tasks: dict[str, dict[str, str]
             w.writerows(md_rows)
         tot_m = sum(r["MinerU页"] for r in md_rows)
         tot_r = sum(r["Reducto页"] for r in md_rows)
+        tot_ai = sum(r["AI自处理页"] for r in md_rows)
         lines = [
             f"# 阶段 1 汇总确认总表（{now()}）", "",
-            f"- 共 **{len(md_rows)}** 个项目完成预检：MinerU 合计 **{tot_m}** 页，Reducto 合计 **{tot_r}** 页。",
+            f"- 共 **{len(md_rows)}** 个项目完成预检：MinerU 合计 **{tot_m}** 页，Reducto 合计 **{tot_r}** 页，AI 自己处理合计 **{tot_ai}** 页。",
             f"- 已生成离线勾选网页：`{reports / CONFIRM_HTML}`（双击打开勾选后导出 `batch-approval.json` 再跑 `build`）。", "",
             "| " + " | ".join(md_rows[0]) + " |",
             "|" + " --- |" * len(md_rows[0]),
@@ -887,12 +1002,13 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
         update_task(work, tasks, pid, 状态="需人处理", 问题类别="失败", 最近说明="原始资料目录不存在", 需人处理=f"检查路径 {row['原始资料']}")
         return
 
-    if not package_ok(cfg, pid):
+    raw_dir = Path(row["原始资料"])
+    if not package_ok(cfg, pid, raw_dir=raw_dir):
         update_task(work, tasks, pid, 状态="初筛中")
         res = run_agent(cfg, pid, row, "screen", screen_prompt(row, p, submitter))
         if DRY_RUN:
             return
-        if not package_ok(cfg, pid, use_cache=False):
+        if not package_ok(cfg, pid, use_cache=False, raw_dir=raw_dir):
             gate = classify_gate({"gate": "none"}, res)
             st = "需人处理" if res["status"] == "need_human" else "失败"
             update_task(work, tasks, pid, 状态=st, 问题类别=gate, 最近说明=res["summary"], 需人处理=res["human_action"])
@@ -950,7 +1066,13 @@ def _sync_reports_to_shared(
     batch_name = str(cfg.get("batch_archive_name") or "").strip()
     if not batch_name:
         tag = safe_folder_name(submitter if submitter and submitter != "optimizer" else work.name)
-        batch_name = f"{datetime.now():%Y-%m-%d_%H%M}_{tag}"
+        base_name = f"{datetime.now():%Y-%m-%d_%H%M%S}_{tag}"
+        candidate = base_name
+        idx = 2
+        while (root / candidate).exists():
+            candidate = f"{base_name}_{idx}"
+            idx += 1
+        batch_name = candidate
         cfg["batch_archive_name"] = batch_name
         cfg_path = work / CONFIG_NAME
         if cfg_path.is_file():
@@ -1314,11 +1436,8 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
     return 0
 
 
-def _copy_package_without_hardlinks(src_pkg: Path, dst_pkg: Path) -> list[str]:
-    """Make the shared package match the local one, except 审计记录/按知识库名字 (kb_relink rebuilds it there).
-
-    Files the new package no longer holds (withdrawn or excluded on re-screening) are removed from the
-    shared copy; the local package still holds the screening record. Returns the removed relative paths."""
+def _sync_package_new_files(src_pkg: Path, dst_pkg: Path) -> None:
+    """Copy new or updated files from local package to shared copy without deleting existing files yet."""
     skip_rel = Path("审计记录") / "按知识库名字"
     for root, dirnames, filenames in os.walk(long_path(src_pkg)):
         root_p = Path(root.removeprefix("\\\\?\\"))
@@ -1336,6 +1455,9 @@ def _copy_package_without_hardlinks(src_pkg: Path, dst_pkg: Path) -> list[str]:
             if not d_file.is_file() or d_file.stat().st_size != s_file.stat().st_size or sha256_file(s_file) != sha256_file(d_file):
                 shutil.copy2(long_path(s_file), long_path(d_file))
 
+
+def _prune_package_removed_files(src_pkg: Path, dst_pkg: Path) -> list[str]:
+    """Delete shared package files no longer present in src_pkg, keeping 审计记录/按知识库名字."""
     removed: list[str] = []
     base = dst_pkg.resolve()
     for root, dirnames, filenames in os.walk(dst_pkg):
@@ -1352,6 +1474,15 @@ def _copy_package_without_hardlinks(src_pkg: Path, dst_pkg: Path) -> list[str]:
             Path(long_path(target)).unlink()
             removed.append(rel_file.as_posix())
     return sorted(removed)
+
+
+def _copy_package_without_hardlinks(src_pkg: Path, dst_pkg: Path) -> list[str]:
+    """Make the shared package match the local one, except 审计记录/按知识库名字 (kb_relink rebuilds it there).
+
+    Files the new package no longer holds (withdrawn or excluded on re-screening) are removed from the
+    shared copy; the local package still holds the screening record. Returns the removed relative paths."""
+    _sync_package_new_files(src_pkg, dst_pkg)
+    return _prune_package_removed_files(src_pkg, dst_pkg)
 
 
 def _acquire_vault_lock(cfg: dict[str, Any], vault: Path, what: str) -> bool:
@@ -1416,7 +1547,7 @@ def _release_one(
             raise SystemExit(f"{pid} 共享目录版本（{shared_pub}）比本地版本（{local_pub_at}）更新，拒绝覆盖；确认要合并请加 --force-merge。")
         if not (p["run"] / BUILD_DIR).is_dir():
             raise SystemExit(f"{pid} 共享目录已存在旧库且本机 run 目录已删，为防覆盖人工台账，请带 --vault <共享库> 重建后再发布。")
-        removed_files = _copy_package_without_hardlinks(p["package"], target_pkg)
+        _sync_package_new_files(p["package"], target_pkg)
         pub_cmd = [
             sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "publish_vault.py")),
             "--out", str(p["run"]), "--vault", str(target_vault),
@@ -1433,7 +1564,7 @@ def _release_one(
         shutil.move(str(tmp_vault), str(target_vault))
         if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
             raise SystemExit(f"无法获取共享库写锁：{target_vault}")
-        removed_files = _copy_package_without_hardlinks(p["package"], target_pkg)
+        _sync_package_new_files(p["package"], target_pkg)
 
     # Relink vault file:// links to shared package (preferring canonical UNC when reachable locally, else relink local then rewrite UNC if needed)
     relink_pkg_arg = canonical_pkg if Path(canonical_pkg).is_dir() else str(target_pkg)
@@ -1461,6 +1592,9 @@ def _release_one(
         changed = relink_pages(target_vault, pairs, False)
         record_place(target_vault, pairs, False)
         keep_receipt(target_vault, changed, False)
+
+    # Prune withdrawn files from shared package only after vault publish + relink + 0 broken links succeed.
+    removed_files = _prune_package_removed_files(p["package"], target_pkg)
 
     v_cfg_path = target_vault / "05_数据与审核/70_构建状态/kb-config.json"
     v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
@@ -1507,12 +1641,16 @@ def _cleanup_project(cfg: dict[str, Any], pid: str) -> int:
     p = proj_paths(cfg, pid)
     freed = 0
     for folder in (p["run"], p["working"]):
-        if folder.is_dir():
+        if _is_link_or_reparse(folder):
+            if DRY_RUN:
+                raise SystemExit(f"拒绝清理 {folder}：检测到符号链接或目录联接（junction）。")
+            safe_rmtree(folder, p["base"], allowed_names={"run", "_working"})
+        elif folder.is_dir():
             size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
             if DRY_RUN:
                 print(f"[DRY-RUN] 将清理 {folder}（约 {round(size / (1024**2), 1)} MB）")
             else:
-                safe_rmtree(folder, p["base"])
+                safe_rmtree(folder, p["base"], allowed_names={"run", "_working"})
                 freed += size
     return freed
 

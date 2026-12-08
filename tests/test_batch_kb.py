@@ -739,6 +739,184 @@ class SafetyFixTests(unittest.TestCase):
             # A drive that is not the shared root's is left alone.
             self.assertNotIn("kb-share", storage_utils.to_canonical_path("R:\\other", profile))
 
+    def test_safe_rmtree_and_cleanup_refuse_windows_junction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            base = work / "projects" / "P-001"
+            pkg = base / "02_初筛包"
+            run_link = base / "run"
+            pkg.mkdir(parents=True)
+            (pkg / "a.txt").write_text("important", encoding="utf-8")
+
+            try:
+                if os.name == "nt":
+                    proc = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(run_link), str(pkg)],
+                        capture_output=True, text=True,
+                    )
+                    if proc.returncode != 0:
+                        self.skipTest(f"mklink /J unavailable: {proc.stderr or proc.stdout}")
+                else:
+                    os.symlink(pkg, run_link)
+
+                cfg = {"work_root": str(work)}
+                with self.assertRaises(SystemExit):
+                    batch_kb.safe_rmtree(run_link, base, allowed_names={"run", "_working"})
+                with self.assertRaises(SystemExit):
+                    batch_kb._cleanup_project(cfg, "P-001")
+                self.assertEqual((pkg / "a.txt").read_text(encoding="utf-8"), "important")
+            finally:
+                if run_link.exists() or os.path.islink(run_link):
+                    try:
+                        os.rmdir(run_link)
+                    except OSError:
+                        if os.path.islink(run_link):
+                            os.unlink(run_link)
+
+    def test_init_and_package_ok_detect_changed_raw_materials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            raw = root / "raw_p1"
+            raw.mkdir()
+            (raw / "v1.txt").write_text("version 1", encoding="utf-8")
+            csv_in = write_csv(root / "p.csv", [["P-001", "甲公司", "", "优化师A", str(raw), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(csv_in), "--skills-dir", str(SKILLS_ROOT)]), 0)
+            # Same materials: re-init succeeds.
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(csv_in)]), 0)
+
+            # Mutate raw materials -> re-init must stop instead of silently reusing stale project.
+            (raw / "v2.txt").write_text("version 2", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                batch_kb.main(["init", "--work-root", str(work), "--csv", str(csv_in)])
+            self.assertIn("内容已变化", str(ctx.exception))
+
+            # package_ok must return False if screened_raw_fingerprint differs from current raw_dir.
+            cfg = batch_kb.load_config(work)
+            p = batch_kb.proj_paths(cfg, "P-001")
+            manifest = p["package"] / "审计记录" / "package-manifest.json"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text('{"files": []}', encoding="utf-8")
+            p["verify_cache"].write_text(
+                json.dumps({"manifest_sha256": batch_kb.sha256_file(manifest), "verified": True, "raw_fingerprint": "old-fp"}),
+                encoding="utf-8",
+            )
+            batch_kb._save_project_state(p, {"screened_raw_fingerprint": "old-fp"})
+            self.assertFalse(batch_kb.package_ok(cfg, "P-001", raw_dir=raw))
+
+    def test_new_batch_gets_fresh_shared_archive_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            shared = root / "shared"
+            raw1, raw2 = root / "raw1", root / "raw2"
+            raw1.mkdir()
+            raw2.mkdir()
+            (raw1 / "a.txt").write_text("a", encoding="utf-8")
+            (raw2 / "b.txt").write_text("b", encoding="utf-8")
+
+            c1 = write_csv(root / "b1.csv", [["P-001", "甲公司", "", "张三", str(raw1), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1), "--shared-root", str(shared)]), 0)
+            (work / "reports").mkdir(parents=True, exist_ok=True)
+            (work / "reports" / batch_kb.REPORT_MD).write_text("# batch 1\n", encoding="utf-8")
+            cfg = batch_kb.load_config(work)
+            dst1 = batch_kb._sync_reports_to_shared(cfg, submitter="张三")
+            self.assertIsNotNone(dst1)
+            assert dst1 is not None
+            self.assertTrue((dst1 / batch_kb.REPORT_MD).is_file())
+
+            # Resuming the same unchanged batch keeps the same batch_archive_name.
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1)]), 0)
+            self.assertEqual(batch_kb.load_config(work).get("batch_archive_name"), dst1.name)
+
+            # Adding a new project (new batch) clears batch_archive_name and mints a fresh archive dir.
+            c2 = write_csv(root / "b2.csv", [["P-002", "乙公司", "", "张三", str(raw2), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c2)]), 0)
+            self.assertNotIn("batch_archive_name", batch_kb.load_config(work))
+            (work / "reports" / batch_kb.REPORT_MD).write_text("# batch 2\n", encoding="utf-8")
+            cfg2 = batch_kb.load_config(work)
+            dst2 = batch_kb._sync_reports_to_shared(cfg2, submitter="张三")
+            self.assertIsNotNone(dst2)
+            assert dst2 is not None
+            self.assertNotEqual(dst1, dst2)
+            self.assertIn("# batch 1", (dst1 / batch_kb.REPORT_MD).read_text(encoding="utf-8"))
+            self.assertIn("# batch 2", (dst2 / batch_kb.REPORT_MD).read_text(encoding="utf-8"))
+
+    def test_release_failure_does_not_delete_withdrawn_shared_package_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            shared = root / "shared"
+            raw = root / "raw"
+            raw.mkdir()
+            c1 = write_csv(root / "p.csv", [["P-001", "甲公司", "", "优化师A", str(raw), "极速版"]])
+            self.assertEqual(batch_kb.main([
+                "init", "--work-root", str(work), "--csv", str(c1),
+                "--skills-dir", str(SKILLS_ROOT), "--shared-root", str(shared),
+            ]), 0)
+            cfg = batch_kb.load_config(work)
+            tasks = batch_kb.load_tasks(work)
+            p = batch_kb.proj_paths(cfg, "P-001")
+            # Local package (new version without old.pdf) & valid local vault.
+            (p["package"] / "A-原文保留").mkdir(parents=True)
+            (p["package"] / "A-原文保留" / "new.pdf").write_text("new", encoding="utf-8")
+            (p["package"] / "审计记录").mkdir(parents=True)
+            (p["package"] / "审计记录" / "package-manifest.json").write_text("{}", encoding="utf-8")
+            (p["run"] / batch_kb.BUILD_DIR).mkdir(parents=True)
+            (p["run"] / batch_kb.BUILD_DIR / "校验结果.json").write_text('{"verified": true}', encoding="utf-8")
+
+            local_vault = Path(cfg["staged_vault_root"]) / "P-001_甲公司知识库"
+            (local_vault / "05_数据与审核" / "50_运行记录").mkdir(parents=True)
+            (local_vault / batch_kb.RECEIPT_REL).write_text(
+                json.dumps({"build_id": "b-2", "published_at": "2026-12-08T10:00:00"}), encoding="utf-8"
+            )
+
+            # Existing shared vault + shared package containing old.pdf (withdrawn in new package).
+            profile = storage_utils.load_storage_profile(Path(cfg["storage_profile"]))
+            shared_vault = Path(profile.shared_vault_root) / local_vault.name
+            (shared_vault / "05_数据与审核" / "50_运行记录").mkdir(parents=True)
+            (shared_vault / batch_kb.RECEIPT_REL).write_text(
+                json.dumps({"build_id": "b-1", "published_at": "2026-12-07T10:00:00"}), encoding="utf-8"
+            )
+            shared_pkg = Path(profile.shared_package_root) / "P-001_甲公司_初筛包"
+            (shared_pkg / "A-原文保留").mkdir(parents=True)
+            withdrawn_file = shared_pkg / "A-原文保留" / "old.pdf"
+            withdrawn_file.write_text("still linked by old vault", encoding="utf-8")
+
+            from unittest import mock
+
+            def fail_publish(cmd, **_kwargs):
+                if any("publish_vault.py" in str(x) for x in cmd):
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="模拟网络中断")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(batch_kb, "kb_stage", return_value={"stage": "done"}), \
+                 mock.patch.object(batch_kb, "_check_vault_links", return_value=(0, 0)), \
+                 mock.patch.object(batch_kb.subprocess, "run", side_effect=fail_publish):
+                with self.assertRaises(SystemExit) as ctx:
+                    batch_kb._release_one(cfg, tasks, "P-001", profile)
+                self.assertIn("合并发布到已有共享库失败", str(ctx.exception))
+
+            self.assertTrue(withdrawn_file.is_file())
+            self.assertTrue((shared_pkg / "A-原文保留" / "new.pdf").is_file())
+
+    def test_confirm_page_shows_ai_fallback_when_reducto_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            html_path = confirm_page.build_batch_confirm_html(
+                [{
+                    "project_id": "P-001", "company": "示例", "mode": "极速版",
+                    "reducto_ok": False, "mineru_pages": 3, "reducto_pages": 0, "ai_pages": 9,
+                    "plan_digest": "abc123", "d_groups": [],
+                }],
+                Path(tmp) / "confirm.html",
+                {"max_reducto_pages_per_batch": 10, "max_reducto_pages_per_project": 5},
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("AI 自处理", html_text)
+            self.assertIn("本机未配 Reducto API", html_text)
+            self.assertIn('"reducto_pages": 0', html_text)
+
 
 if __name__ == "__main__":
     unittest.main()

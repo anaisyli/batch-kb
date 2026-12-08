@@ -245,25 +245,28 @@ function initState() {{
 }}
 
 function renderKpis() {{
-  let mineru = 0, reducto = 0, dGroups = 0, active = 0;
+  let mineru = 0, reducto = 0, aiPages = 0, dGroups = 0, active = 0;
   for (const p of PAYLOAD.projects) {{
     const st = state[p.project_id];
     if (st.mode === '跳过') continue;
     active++;
     if (st.fallback_mineru) {{
-      mineru += (p.mineru_pages || 0) + (p.reducto_pages || 0);
+      mineru += (p.mineru_pages || 0) + (p.reducto_pages || 0) + (p.ai_pages || 0);
     }} else {{
       mineru += (p.mineru_pages || 0);
       reducto += (p.reducto_pages || 0);
+      aiPages += (p.ai_pages || 0);
     }}
     dGroups += (p.d_groups || []).length;
   }}
   const cap = PAYLOAD.caps.max_reducto_pages_per_batch || 500;
   const overCap = reducto > cap;
+  const aiKpi = aiPages > 0 ? `<div class="kpi"><div class="lbl">AI 自处理页数（不传云端）</div><div class="val">${{aiPages}} 页</div></div>` : '';
   document.getElementById('kpis').innerHTML = `
     <div class="kpi"><div class="lbl">本次开跑项目</div><div class="val">${{active}} / ${{PAYLOAD.projects.length}}</div></div>
     <div class="kpi"><div class="lbl">免费 MinerU 总页数</div><div class="val">${{mineru}} 页</div></div>
     <div class="kpi ${{overCap ? 'warn' : ''}}"><div class="lbl">付费 Reducto 总页数（上限 ${{cap}}）</div><div class="val">${{reducto}} 页</div></div>
+    ${{aiKpi}}
     <div class="kpi"><div class="lbl">D 类待定分组</div><div class="val">${{dGroups}} 组</div></div>
   `;
 }}
@@ -303,6 +306,11 @@ function renderProjects() {{
           `;
         }}).join('') + `</div>`;
 
+    const aiBadge = (p.ai_pages || 0) > 0 && !st.fallback_mineru
+      ? `<span class="badge">AI 自处理 ${{p.ai_pages}} 页</span>` : '';
+    const aiNote = !p.reducto_ok && (p.ai_pages || 0) > 0 && !st.fallback_mineru
+      ? '<div style="margin-top:6px;font-size:12px;color:#0369a1;">ℹ 本机未配 Reducto API，画册/PPT 默认由 AI 自己处理（0 付费页）；如需改用免费 MinerU 可勾选上方选项。</div>'
+      : '';
     return `
       <div class="proj">
         <div class="proj-head">
@@ -310,6 +318,7 @@ function renderProjects() {{
             <span class="proj-title">${{esc(p.project_id)}} · ${{esc(p.company)}}</span>
             <span class="badge">免费 ${{p.mineru_pages || 0}} 页</span>
             <span class="badge ${{overProj ? 'warn' : ''}}">画册/PPT ${{p.reducto_pages || 0}} 页</span>
+            ${{aiBadge}}
             <span class="badge">预计 ${{esc(p.estimate_time || '-')}}</span>
           </div>
           <div style="font-size:12px;color:#6b7280;">计划指纹：${{esc((p.plan_digest || '').slice(0, 12))}}</div>
@@ -324,6 +333,7 @@ function renderProjects() {{
           </label>
           <label><input type="checkbox" ${{st.fallback_mineru ? 'checked' : ''}} onchange="setFallback('${{p.project_id}}', this.checked)" /> 画册/PPT 改用免费 MinerU（省去付费页数）</label>
         </div>
+        ${{aiNote}}
         ${{dHtml}}
       </div>
     `;
