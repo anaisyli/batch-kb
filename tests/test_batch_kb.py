@@ -16,7 +16,18 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILLS_ROOT = ROOT.parent
+
+
+def _resolve_skills_root() -> Path:
+    for cand in (ROOT.parent, Path.home() / ".codex" / "skills", Path.home() / ".agents" / "skills", Path(r"D:\CodexSkills")):
+        if (cand / "compile-enterprise-knowledge" / "scripts" / "kb_next.py").is_file() and (
+            cand / "prepare-seo-knowledge-materials" / "scripts" / "verify_package.py"
+        ).is_file():
+            return cand
+    return ROOT.parent
+
+
+SKILLS_ROOT = _resolve_skills_root()
 sys.path.insert(0, str(ROOT))
 
 import batch_kb  # noqa: E402
