@@ -75,9 +75,17 @@ PROJECT_ID = re.compile(r"P-(\d{3,4})")
 PROJECT_RANGE = re.compile(r"P-(\d{3,4})\s*[~～至到—–-]\s*P-(\d{3,4})")
 
 COLUMNS = [
-    "项目ID", "公司名", "官网", "负责人", "原始资料", "模式", "跳过",
+    "项目ID", "公司名", "官网", "负责人", "原始资料", "项目文件夹", "模式", "跳过",
     "状态", "阶段", "最近说明", "需人处理", "问题类别", "更新时间", "批次",
 ]
+DEFAULT_RUNS_ROOT = "K:\\SEO-Runs"
+RECORD_DIR = "02_初筛记录"
+SCREEN_CSV = "初筛清单.csv"
+SCREEN_SETTINGS = "初筛设置.json"
+SCREEN_NOTE = "初筛说明.md"
+FOLDER_UNSURE = "需确认"
+FOLDER_PREFIX = re.compile(r"^\s*(?:P-\d{3,4}[_\-\s]+|\d+\s*[.．、_\-\s]\s*)", re.I)
+FOLDER_SUFFIXES = ("客户提供知识库", "知识库", "SEO")
 BUILD_DIR = "04_知识库构建"
 WEBSITE_CANDIDATE = "website-candidate.json"
 RECEIPT_REL = Path("05_数据与审核/50_运行记录/compile-enterprise-knowledge-receipt.json")
@@ -220,6 +228,79 @@ def update_task(work_root: Path, tasks: dict[str, dict[str, str]], pid: str, **f
     with _io_lock:
         tasks[pid].update({k: v for k, v in fields.items() if k in COLUMNS}, 更新时间=now())
     save_tasks(work_root, tasks)
+
+
+def _local_drive(drive: str) -> bool:
+    """True for a local fixed/removable disk; a network, missing or unknown drive is not local."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(drive.upper() + "\\") in (2, 3, 6)
+    except Exception:
+        return False
+
+
+def to_shared_unc(raw: str, profile: StorageProfile, label: str) -> str:
+    """Canonical UNC for a shared folder; a mapped drive without a known UNC stops, a local path only warns."""
+    text = (raw or "").strip().rstrip("\\/")
+    canon = to_canonical_path(text, profile)
+    if canon.startswith("\\\\"):
+        return canon
+    m = re.match(r"^([A-Za-z]:)", text)
+    if m and not _local_drive(m.group(1)):
+        drive = m.group(1).upper()
+        raise SystemExit(f"{label} {text} 在映射盘 {drive} 上，但查不到它对应的共享盘地址（UNC）。"
+                         f"请加 --drive-map {drive}=\\\\服务器\\共享目录 后重跑。")
+    print(f"注意：{label} {canon} 是本机路径，同事的电脑打不开；正式使用请改放共享盘。")
+    return canon
+
+
+def _folder_key(name: str) -> str:
+    key = FOLDER_PREFIX.sub("", (name or "").strip())
+    changed = True
+    while changed:
+        changed = False
+        for suffix in FOLDER_SUFFIXES:
+            if len(key) > len(suffix) and key.upper().endswith(suffix.upper()):
+                key = key[: -len(suffix)].rstrip(" _-－—")
+                changed = True
+    return key.strip().casefold()
+
+
+def match_project_folder(runs_root: Path, company: str, raw_dir: str) -> tuple[str, list[str]]:
+    """Find the project's SEO-Runs folder by company or raw-folder name; ambiguous matches need a person."""
+    keys = {_folder_key(company), _folder_key(Path(raw_dir).name)} - {""}
+    try:
+        names = sorted(d.name for d in runs_root.iterdir() if d.is_dir() and not d.name.startswith(("_", ".")))
+    except OSError:
+        names = []
+    hits = [n for n in names if _folder_key(n) in keys]
+    if len(hits) == 1:
+        return hits[0], []
+    if hits:
+        return FOLDER_UNSURE, hits
+    return safe_folder_name(company), []
+
+
+def assign_project_folders(work: Path, tasks: dict[str, dict[str, str]], profile: StorageProfile, pids: list[str]) -> None:
+    if not profile.project_archive_root:
+        return
+    runs_root = Path(profile.project_archive_root)
+    changed = False
+    for pid in pids:
+        row = tasks[pid]
+        if row.get("项目文件夹") and row["项目文件夹"] != FOLDER_UNSURE:
+            continue
+        folder, hits = match_project_folder(runs_root, row.get("公司名") or pid, row.get("原始资料") or "")
+        row["项目文件夹"] = folder
+        if hits:
+            row.update(状态="需人处理", 问题类别="项目文件夹", 更新时间=now(),
+                       需人处理=f"项目档案目录 {runs_root} 下有多个候选文件夹：{'、'.join(hits)}；"
+                       "请在 tasks.csv「项目文件夹」列填写其中一个后重跑")
+        changed = True
+    if changed:
+        save_tasks(work, tasks)
 
 
 def default_skills_dir() -> Path:
@@ -779,7 +860,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     profile_path = Path(args.storage_profile).resolve() if args.storage_profile else (work / STORAGE_PROFILE_NAME)
     shared_root = (getattr(args, "shared_root", "") or "").strip().rstrip("\\/")
     drive_maps = getattr(args, "drive_map", None) or []
-    if shared_root or drive_maps:
+    vault_root = (getattr(args, "vault_root", "") or "").strip()
+    runs_root = (getattr(args, "runs_root", "") or "").strip()
+    if shared_root:
+        print("提示：--shared-root 是旧参数（配置 01_Obsidian知识库 / 02_初筛包归档 / 03_批量建库记录 旧布局）。"
+              f"新布局请改用 --vault-root <知识库分组目录> --runs-root <项目档案目录，默认 {DEFAULT_RUNS_ROOT}>。")
+    if shared_root or drive_maps or vault_root or runs_root:
         profile = load_storage_profile(profile_path if profile_path.is_file() else None)
         if shared_root:
             sroot = Path(shared_root)
@@ -795,6 +881,13 @@ def cmd_init(args: argparse.Namespace) -> int:
                     drv += ":"
                 if drv and target.strip():
                     profile.drive_mappings[drv.upper()] = target.strip().rstrip("\\/")
+        if vault_root or runs_root:
+            if not vault_root and not profile.shared_vault_root:
+                raise SystemExit("新布局需要 --vault-root <知识库分组目录>（如 K:\\知识库\\联网test）。")
+            if vault_root:
+                profile.shared_vault_root = to_shared_unc(vault_root, profile, "知识库分组目录")
+            profile.project_archive_root = to_shared_unc(runs_root or profile.project_archive_root or DEFAULT_RUNS_ROOT,
+                                                         profile, "项目档案目录")
         save_storage_profile(profile_path, profile)
     elif not profile_path.is_file():
         save_storage_profile(profile_path, load_storage_profile(None))
@@ -900,6 +993,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                     "负责人": (row.get("负责人") or row.get("owner") or "").strip(),
                     "模式": (row.get("模式") or row.get("mode") or "极速版").strip() or "极速版",
                     "跳过": (row.get("跳过") or "否").strip() or "否",
+                    "项目文件夹": (row.get("项目文件夹") or row.get("project_folder") or "").strip(),
                 })
     elif args.raw_root:
         raw = Path(args.raw_root).resolve()
@@ -918,6 +1012,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         raise SystemExit("导入停止，任务清单没有改动：\n- " + "\n- ".join(problems)
                          + "\n同一个编号是另一家客户时，请换一个编号；要开新的一批，请换一个新的 --work-root。")
     save_tasks(work, tasks)
+    assign_project_folders(work, tasks, load_storage_profile(profile_path), in_batch)
     for pid, fp in new_fps:
         p_info = proj_paths({"work_root": str(work)}, pid)
         state = _load_project_state(p_info)
@@ -2103,7 +2198,9 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--csv", default="", help="可选：按 CSV 导入任意命名的项目目录")
     p_init.add_argument("--skills-dir", default="")
     p_init.add_argument("--storage-profile", default="")
-    p_init.add_argument("--shared-root", default="", help="共享盘根目录（自动配置 01_Obsidian知识库 与 02_初筛包归档）")
+    p_init.add_argument("--shared-root", default="", help="旧参数：共享盘根目录（配置 01_Obsidian知识库 / 02_初筛包归档 / 03_批量建库记录 旧布局）")
+    p_init.add_argument("--vault-root", default="", help="知识库分组目录，如 K:\\知识库\\联网test（存为 UNC）")
+    p_init.add_argument("--runs-root", default="", help=f"项目档案目录（默认 {DEFAULT_RUNS_ROOT}，存为 UNC），初筛记录放在 <项目文件夹>\\{RECORD_DIR}")
     p_init.add_argument("--drive-map", action="append", default=[], help="盘符映射，如 K:=\\\\fileserver\\kb-share（可重复）")
 
     for name, text in (

@@ -1284,6 +1284,84 @@ class InPlaceRecordTests(unittest.TestCase):
             again.shared_batch_reports_root = "\\\\192.0.2.10\\kb\\自定义"
             self.assertEqual(again.resolved_batch_reports_root(), Path("\\\\192.0.2.10\\kb\\自定义"))
 
+    def test_init_new_roots_are_stored_as_unc(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            c1 = write_csv(root / "p.csv", [["P-001", "甲公司", "", "张三", str(raw), "极速版"]])
+            work = root / "work"
+            with mock.patch.object(batch_kb, "match_project_folder", return_value=("甲公司", [])):
+                self.assertEqual(batch_kb.main([
+                    "init", "--work-root", str(work), "--csv", str(c1),
+                    "--vault-root", "Z:\\知识库\\联网test", "--runs-root", "Z:\\SEO-Runs",
+                    "--drive-map", "Z:=\\\\192.0.2.10\\onlytest1",
+                ]), 0)
+            prof = storage_utils.load_storage_profile(work / batch_kb.STORAGE_PROFILE_NAME)
+            self.assertEqual(prof.shared_vault_root, "\\\\192.0.2.10\\onlytest1\\知识库\\联网test")
+            self.assertEqual(prof.project_archive_root, "\\\\192.0.2.10\\onlytest1\\SEO-Runs")
+            self.assertEqual(prof.shared_package_root, "")
+            self.assertEqual(prof.resolved_batch_reports_root(), Path("\\\\192.0.2.10\\onlytest1\\SEO-Runs\\_批量建库记录"))
+            self.assertEqual(batch_kb.load_tasks(work)["P-001"]["项目文件夹"], "甲公司")
+
+            # A mapped drive with no known UNC stops instead of writing a drive letter into shared records.
+            work2 = root / "work2"
+            with mock.patch.object(storage_utils, "_wnet_unc_for_drive", return_value=None), \
+                 mock.patch.object(batch_kb, "_local_drive", return_value=False):
+                with self.assertRaises(SystemExit) as ctx:
+                    batch_kb.main(["init", "--work-root", str(work2), "--csv", str(c1), "--vault-root", "Q:\\知识库\\组"])
+            self.assertIn("--drive-map Q:", str(ctx.exception))
+            self.assertFalse((work2 / batch_kb.STORAGE_PROFILE_NAME).exists())
+
+    def test_legacy_shared_root_still_works_but_points_to_new_options(self) -> None:
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            c1 = write_csv(root / "p.csv", [["P-001", "甲公司", "", "张三", str(raw), "极速版"]])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                batch_kb.main(["init", "--work-root", str(root / "work"), "--csv", str(c1), "--shared-root", str(root / "s")])
+            self.assertIn("--vault-root", out.getvalue())
+            prof = storage_utils.load_storage_profile(root / "work" / batch_kb.STORAGE_PROFILE_NAME)
+            self.assertEqual(prof.project_archive_root, "")
+            # Legacy layout: no SEO-Runs folder is chosen and the package stays on this computer.
+            self.assertEqual(batch_kb.load_tasks(root / "work")["P-001"]["项目文件夹"], "")
+
+    def test_project_folder_column_is_added_and_matched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            with (work / batch_kb.TASKS_NAME).open("w", encoding="utf-8-sig", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["项目ID", "公司名", "官网", "负责人", "原始资料", "模式", "跳过", "状态"])
+                w.writerow(["P-001", "深圳市视领科技有限公司", "", "张三", str(root / "65.深圳市视领科技有限公司"), "极速版", "否", "待预估"])
+                w.writerow(["P-002", "深圳伟创", "", "张三", str(root / "深圳伟创"), "极速版", "否", "待预估"])
+                w.writerow(["P-003", "新客户", "", "张三", str(root / "新客户资料"), "极速版", "否", "待预估"])
+            tasks = batch_kb.load_tasks(work)
+            self.assertEqual(tasks["P-001"]["项目文件夹"], "")
+            runs = root / "SEO-Runs"
+            for name in ("65.深圳市视领科技有限公司客户提供知识库", "深圳伟创知识库", "深圳伟创 SEO", "_批量建库记录", "其他公司"):
+                (runs / name).mkdir(parents=True)
+            profile = storage_utils.StorageProfile(project_archive_root=str(runs))
+            batch_kb.assign_project_folders(work, tasks, profile, sorted(tasks))
+            again = batch_kb.load_tasks(work)
+            self.assertEqual(again["P-001"]["项目文件夹"], "65.深圳市视领科技有限公司客户提供知识库")
+            self.assertEqual(again["P-002"]["项目文件夹"], batch_kb.FOLDER_UNSURE)
+            self.assertEqual(again["P-002"]["状态"], "需人处理")
+            self.assertIn("深圳伟创知识库", again["P-002"]["需人处理"])
+            self.assertEqual(again["P-003"]["项目文件夹"], "新客户")
+            header = (work / batch_kb.TASKS_NAME).read_text(encoding="utf-8-sig").splitlines()[0]
+            self.assertIn("项目文件夹", header)
+            # A folder the optimizer filled in by hand is kept.
+            again["P-002"]["项目文件夹"] = "深圳伟创知识库"
+            batch_kb.assign_project_folders(work, again, profile, ["P-002"])
+            self.assertEqual(again["P-002"]["项目文件夹"], "深圳伟创知识库")
+
 
 if __name__ == "__main__":
     unittest.main()
