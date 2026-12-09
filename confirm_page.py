@@ -18,6 +18,35 @@ MEDIA_EXTS = {
     ".psd", ".ai", ".eps", ".dwg", ".dxf", ".step", ".stp",
 }
 SYSTEM_NAMES = {"thumbs.db", "ehthumbs.db", ".ds_store", "desktop.ini"}
+E_REASON_CN = {
+    "system_file": "系统文件", "temp_file": "临时文件", "empty_file": "空文件", "program_file": "程序文件",
+    "program_archive": "程序/开发包压缩包", "empty_archive": "空压缩包", "archive_already_extracted": "已解压过的压缩包",
+    "duplicate_archive": "重复压缩包", "duplicate_in_source": "与原件重复", "unpacked_archive": "已解压的压缩包本体",
+    "source_missing": "原件已不在", "competitor": "竞品资料", "seo_ops": "SEO 运营资料", "internal_ops": "内部运营资料",
+    "order_finance": "订单/财务单据", "quotation": "报价单",
+}
+
+
+def screen_summary(record: Path) -> dict[str, Any] | None:
+    """A/D/E counts, top E reasons and a link to 初筛说明.md from an in-place 初筛清单.csv."""
+    import csv
+    from collections import Counter
+
+    csv_path = record / "初筛清单.csv"
+    if not csv_path.is_file():
+        return None
+    counts = {"A": 0, "D": 0, "E": 0}
+    reasons: Counter[str] = Counter()
+    with csv_path.open(encoding="utf-8-sig", newline="") as fh:
+        for row in csv.DictReader(fh):
+            cls = (row.get("类别") or "").strip()
+            if cls in counts:
+                counts[cls] += 1
+            if cls == "E":
+                code = (row.get("原因代码") or "").strip()
+                reasons[E_REASON_CN.get(code, code or "未写原因")] += 1
+    note = record / "初筛说明.md"
+    return {**counts, "top_e": reasons.most_common(3), "note_uri": note.as_uri() if note.is_file() else ""}
 
 
 def _is_system(name: str) -> bool:
@@ -351,6 +380,12 @@ function renderProjects() {{
         ${{customInput}}
       </div>
     `;
+    const si = p.screen_info;
+    const screenHtml = si
+      ? `<div class="d-note" style="margin-top:8px;">初筛：A 纳入 ${{si.A}} / D 待定 ${{si.D}} / E 排除 ${{si.E}}`
+        + ((si.top_e || []).length ? `（主要排除原因：${{si.top_e.map(x => esc(x[0]) + ' ' + x[1]).join('、')}}）` : '')
+        + (si.note_uri ? ` · <a href="${{esc(si.note_uri)}}" target="_blank">初筛说明.md</a>` : '') + '</div>'
+      : '';
     return `
       <div class="proj">
         <div class="proj-head">
@@ -363,6 +398,7 @@ function renderProjects() {{
           </div>
           <div style="font-size:12px;color:#6b7280;">计划指纹：${{esc((p.plan_digest || '').slice(0, 12))}}</div>
         </div>
+        ${{screenHtml}}
         <div class="proj-controls">
           <label>建库模式：
             <select onchange="setMode('${{p.project_id}}', this.value)">

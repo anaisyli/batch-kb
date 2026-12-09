@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from confirm_page import build_batch_confirm_html, group_d_items, load_batch_approval  # noqa: E402
+from confirm_page import build_batch_confirm_html, group_d_items, load_batch_approval, screen_summary  # noqa: E402
 from estimator import estimate_project, load_weights, render_estimate_reports  # noqa: E402
 from storage_utils import (  # noqa: E402
     BatchLock,
@@ -1249,6 +1249,7 @@ def _collect_stage1_summary(
             "estimate_time": est_time,
             "website_info": w_info,
             "d_groups": d_groups,
+            "screen_info": screen_summary(p["package"]) if p["record"] else None,
         })
 
     if md_rows:

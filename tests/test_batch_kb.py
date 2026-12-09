@@ -1527,6 +1527,12 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             self.assertEqual({r: self._snapshot(r) for r in (raw1, raw2)}, before)
             # Batch records go to SEO-Runs\_批量建库记录.
             self.assertTrue(any((runs / "_批量建库记录").iterdir()))
+            page = (work / "reports" / batch_kb.CONFIRM_HTML).read_text(encoding="utf-8")
+            self.assertIn('"screen_info": {"A": 1, "D": 1, "E": 2', page)
+            self.assertIn("订单/财务单据", page)
+            self.assertIn("临时文件", page)
+            self.assertIn((rec1 / "初筛说明.md").as_uri(), page)
+            self.assertIn("初筛：A 纳入", page)
 
             # Rerun: verified record is cached, the card exists, so neither scan nor agent runs again.
             self.assertEqual(batch_kb.main(["prep", "--work-root", str(work)]), 0)
