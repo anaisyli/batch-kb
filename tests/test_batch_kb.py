@@ -1288,6 +1288,7 @@ class InPlaceRecordTests(unittest.TestCase):
             raw = root / "source"
             raw.mkdir()
             (raw / "spec.txt").write_text("Example specification", encoding="utf-8")
+            (raw / "网站SEO知识库.txt").write_text("客户自己的产品与知识库内容", encoding="utf-8")
             pid = "P-001"
             cfg = {"work_root": str(root / "work"), "skills_dir": str(SKILLS_ROOT),
                    "_records": {pid: str(root / "record")}}
@@ -1298,8 +1299,20 @@ class InPlaceRecordTests(unittest.TestCase):
             def review(cfg, pid, row, label, prompt):
                 self.assertNotIn(str(p["package"]), prompt)
                 if label == "review_brief":
-                    self.assertIn("spec.txt", (p["working"] / "screen-brief.md").read_text(encoding="utf-8"))
-                    (p["working"] / "screen-decisions.jsonl").write_text("", encoding="utf-8")
+                    brief_text = (p["working"] / "screen-brief.md").read_text(encoding="utf-8")
+                    snip_text = (p["working"] / "screen-snippets.md").read_text(encoding="utf-8")
+                    self.assertIn("spec.txt", brief_text)
+                    self.assertIn("必须读内容逐一复核", brief_text)
+                    self.assertIn("客户自己的产品与知识库内容", snip_text)
+                    seo_id = next(
+                        line.split("|")[0].lstrip("- ").strip()
+                        for line in brief_text.splitlines()
+                        if "网站SEO知识库.txt" in line and "suspect_seo_ops" in line
+                    )
+                    (p["working"] / "screen-decisions.jsonl").write_text(json.dumps({
+                        "item_id": seo_id, "decision": "A", "reason_code": "reviewed",
+                        "reason_note": "读内容确认为客户知识库，纳入",
+                    }, ensure_ascii=False) + "\n", encoding="utf-8")
                 else:
                     self.assertTrue((p["run"] / batch_kb.BUILD_DIR / "stage1-plan.json").is_file())
                     (p["working"] / "stage1-card.pending.md").write_text("确认卡", encoding="utf-8")

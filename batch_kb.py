@@ -812,20 +812,22 @@ def plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) ->
 
 
 def screen_plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Any]) -> str:
-    """One Agent round for the in-place record: confirm the script's screening by file name, then stage 1."""
+    """One Agent round for the in-place record: review flagged files by content, then stage 1."""
     script = skill_script(cfg, "compile-enterprise-knowledge", "screen_sources.py")
     rec = p["package"]
     decisions = p["working"] / "screen-decisions.jsonl"
     return (
         f"用 compile-enterprise-knowledge 的轻量初筛复核 {row['原始资料']} 的初筛结果，然后接着做阶段 1 预检。\n"
         f"脚本已经跑完 scan，初筛记录目录：{rec}。原始资料只读：不要在原始资料目录里新建、修改、移动、删除或解压任何文件。\n"
-        "初筛规则：客户授权资料默认纳入（A）；只按文件名和文件夹判断，不读全文；系统/程序/订单报价等脚本已判好的不用重判，除非明显判错。\n"
-        f"1. 运行 python \"{script}\" brief --record \"{rec}\" 看精简视图；\n"
-        f"2. 只有确实拿不准的文件，才运行 python \"{script}\" sniff --record \"{rec}\" --id <编号> 看首页摘要；\n"
-        f"3. 需要改判的条目逐行写进 {decisions}（每行 JSON：item_id, decision 为 A/D/E, reason_code, reason_note，"
-        "可选 resource_type, needs_ocr, ask_client），然后运行 "
-        f"python \"{script}\" apply --record \"{rec}\" --decisions \"{decisions}\"；没有要改的就跳过；\n"
-        f"4. 运行 python \"{script}\" check --record \"{rec}\"，必须输出 \"verified\": true；再运行 summary --record \"{rec}\" 刷新初筛说明.md。\n\n"
+        "初筛规则：客户授权资料默认纳入（A）；系统/临时/空/程序文件脚本已直接判 E；"
+        "命中关键词（suspect_*）和来源不明文档（网页转存式文件名、英文长标题、系统下载 PDF 等）必须逐个读前几页或前几千字后定 A/D/E，不得跳过。"
+        "整份疑似竞对文章/行业科普、未署名宣传草稿或内容不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；判 E 必须写明 reason_note。\n"
+        f"1. 运行 python \"{script}\" brief --record \"{rec}\" 看精简视图及「必须读内容逐一复核」清单；\n"
+        f"2. 对「必须读内容逐一复核」清单中的每个文件以及其他来源不明文档，逐一运行 python \"{script}\" sniff --record \"{rec}\" --id <编号> 读前几页/前几千字，够判断归属和是否可用即可；\n"
+        f"3. 把所有待复核项及改判条目逐行写进 {decisions}（每行 JSON：item_id, decision 为 A/D/E, reason_code, reason_note，"
+        "可选 resource_type, needs_ocr, ask_client/cus_note），然后运行 "
+        f"python \"{script}\" apply --record \"{rec}\" --decisions \"{decisions}\"；没有待复核项且无需改判时可跳过；\n"
+        f"4. 运行 python \"{script}\" check --record \"{rec}\" --require-reviewed，必须输出 \"verified\": true；再运行 summary --record \"{rec}\" 刷新初筛说明.md。\n\n"
         "初筛确认后，继续：\n" + plan_prompt(cfg, row, p)
     )
 
@@ -1368,6 +1370,7 @@ def run_screen_scan(cfg: dict[str, Any], pid: str, row: dict[str, str], p: dict[
 def review_shared_record(cfg, pid, row, p):
     """The parent owns SMB access. The two reviewer rounds only use local files."""
     brief = p["working"] / "screen-brief.md"
+    snippets = p["working"] / "screen-snippets.md"
     decisions = p["working"] / "screen-decisions.jsonl"
     build = p["run"] / BUILD_DIR
     config = p["run"] / "kb-config.json"
@@ -1387,20 +1390,23 @@ def review_shared_record(cfg, pid, row, p):
         p["card"].unlink(missing_ok=True)
         pending_card.unlink(missing_ok=True)
         decisions.unlink(missing_ok=True)
+        snippets.unlink(missing_ok=True)
         digest = record_digest(p["package"])
-        execute(screen + ["brief", *record_args, "--out", str(brief)])
+        execute(screen + ["brief", *record_args, "--out", str(brief), "--snippets", str(snippets)])
         review = run_agent(cfg, pid, row, "review_brief",
-            f"只读本地初筛简表 {brief}，按文件名和目录复核，授权资料默认纳入，拿不准的标 D。"
-            f"把改判写到 {decisions}，每行 JSON 含 item_id, decision (A/D/E), reason_code, reason_note。"
-            "无需改判也要生成空文件。不要打开共享盘。"+ UNATTENDED)
+            f"只读本地初筛简表 {brief} 和待复核内容预览 {snippets}。授权常规资料默认纳入（A）；"
+            "对「必须读内容逐一复核」清单里的全部文件，必须根据预览内容逐一判断 A/D/E，不可跳过："
+            "疑似竞对文章/行业科普、未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；判 E 必须写明 reason_note。"
+            f"把全部待复核项与改判写到 {decisions}，每行 JSON 含 item_id, decision (A/D/E), reason_code, reason_note（可选 ask_client/cus_note）。"
+            "若无待复核项且无需改判，生成空文件。不要打开共享盘。" + UNATTENDED)
         if review["status"] != "done":
             return review
         if not decisions.is_file() or digest != record_digest(p["package"]):
             raise ValueError("缺少本轮复核结果或共享盘登记表已变更，请重新预检")
         if decisions.stat().st_size:
             execute(screen + ["apply", *record_args, "--decisions", str(decisions)])
-        if execute(screen + ["check", *record_args]).get("verified") is not True:
-            raise ValueError("共享盘初筛记录未通过校验")
+        if execute(screen + ["check", *record_args, "--require-reviewed"]).get("verified") is not True:
+            raise ValueError("共享盘初筛记录未通过校验（可能仍有未复核的 suspect_* 文件）")
         execute(screen + ["summary", *record_args])
         p["run"].mkdir(parents=True, exist_ok=True)
         if not config.exists():
