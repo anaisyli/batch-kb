@@ -27,9 +27,10 @@ MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024  # 20 GB safety headroom
 class StorageProfile:
     """Storage-agnostic destination config (Windows SMB/UNC, NAS, or Linux mount)."""
 
-    shared_vault_root: str = ""
-    shared_package_root: str = ""
+    shared_vault_root: str = ""  # 知识库分组目录，如 \\server\share\知识库\联网test
+    shared_package_root: str = ""  # 只给旧初筛包发布用
     shared_batch_reports_root: str = ""
+    project_archive_root: str = ""  # 项目档案目录（SEO-Runs）；有值时新项目走原位初筛记录
     registry_dir: str = ""
     canonical_unc_prefix: str = ""
     drive_mappings: dict[str, str] = field(default_factory=dict)
@@ -46,6 +47,8 @@ class StorageProfile:
     def resolved_batch_reports_root(self) -> Path | None:
         if self.shared_batch_reports_root:
             return Path(self.shared_batch_reports_root)
+        if self.project_archive_root:
+            return Path(self.project_archive_root) / "_批量建库记录"
         if self.shared_vault_root:
             return Path(self.shared_vault_root).parent / "03_批量建库记录"
         return None
@@ -74,6 +77,7 @@ def load_storage_profile(path: Path | None) -> StorageProfile:
         shared_vault_root=str(data.get("shared_vault_root") or ""),
         shared_package_root=str(data.get("shared_package_root") or ""),
         shared_batch_reports_root=str(data.get("shared_batch_reports_root") or ""),
+        project_archive_root=str(data.get("project_archive_root") or ""),
         registry_dir=str(data.get("registry_dir") or ""),
         canonical_unc_prefix=str(data.get("canonical_unc_prefix") or ""),
         drive_mappings={str(k).upper(): str(v) for k, v in (data.get("drive_mappings") or {}).items()},
@@ -131,7 +135,8 @@ def to_canonical_path(path: Path | str, profile: StorageProfile | None = None) -
         mapped = mappings.get(drive) or _wnet_unc_for_drive(drive)
         if not mapped and profile and profile.canonical_unc_prefix:
             # The shared roots' own drive letter stands for canonical_unc_prefix when nothing else resolves it.
-            shared_drives = {r[:2].upper() for r in (profile.shared_vault_root, profile.shared_package_root)
+            shared_drives = {r[:2].upper() for r in (profile.shared_vault_root, profile.shared_package_root,
+                                                      profile.project_archive_root)
                              if re.match(r"^[A-Za-z]:", r or "")}
             if drive in shared_drives:
                 mapped = profile.canonical_unc_prefix.rstrip("\\/")

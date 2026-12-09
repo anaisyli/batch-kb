@@ -1269,5 +1269,21 @@ class SafetyFixTests(unittest.TestCase):
             self.assertEqual([r["项目ID"] for r in all_shared_json["projects"]], ["P-001", "P-002"])
 
 
+class InPlaceRecordTests(unittest.TestCase):
+    def test_profile_project_archive_root_and_batch_reports_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "old-profile.json"
+            old.write_text(json.dumps({"shared_vault_root": "\\\\192.0.2.10\\kb\\01_Obsidian知识库"}), encoding="utf-8")
+            prof = storage_utils.load_storage_profile(old)
+            self.assertEqual(prof.project_archive_root, "")
+            self.assertEqual(prof.resolved_batch_reports_root(), Path("\\\\192.0.2.10\\kb\\03_批量建库记录"))
+            prof.project_archive_root = "\\\\192.0.2.10\\kb\\SEO-Runs"
+            storage_utils.save_storage_profile(old, prof)
+            again = storage_utils.load_storage_profile(old)
+            self.assertEqual(again.resolved_batch_reports_root(), Path("\\\\192.0.2.10\\kb\\SEO-Runs\\_批量建库记录"))
+            again.shared_batch_reports_root = "\\\\192.0.2.10\\kb\\自定义"
+            self.assertEqual(again.resolved_batch_reports_root(), Path("\\\\192.0.2.10\\kb\\自定义"))
+
+
 if __name__ == "__main__":
     unittest.main()
