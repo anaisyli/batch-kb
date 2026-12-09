@@ -1424,6 +1424,7 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
         scripts.mkdir(parents=True)
         (scripts / "screen_sources.py").write_text(self.FAKE_SCREEN, encoding="utf-8")
         (scripts / "kb_next.py").write_text('import json\nprint(json.dumps({"stage": "stage1_plan", "gate": "human_approval"}))\n', encoding="utf-8")
+        (scripts / "kb_common.py").write_text('VAULT_LOCK = ".vault.lock"\n\ndef vault_lock(vault, what):\n    return True\n', encoding="utf-8")
         agent = root / "agent.py"
         agent.write_text(self.FAKE_AGENT, encoding="utf-8")
         runs = root / "SEO-Runs"
@@ -1588,6 +1589,95 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             self.assertFalse(p["record"])
             self.assertEqual(p["package"], work / "projects" / "P-001" / "02_初筛包")
             self.assertFalse(batch_kb.proj_paths({"work_root": str(work)}, "P-001")["record"])
+
+    # ---- 原位初筛记录：release ----
+
+    def _released_record_project(self, root: Path) -> tuple[Path, Path, Path, Path]:
+        raw = root / "原始资料" / "甲公司"
+        raw.mkdir(parents=True)
+        (raw / "产品.pdf").write_text("pdf", encoding="utf-8")
+        work, runs, calls = self._record_workspace(root, [["P-001", "甲公司", "", "张三", str(raw), "极速版"]])
+        self.assertEqual(batch_kb.main(["prep", "--work-root", str(work)]), 0)
+        cfg = batch_kb.load_config(work)
+        local_vault = Path(cfg["staged_vault_root"]) / "P-001_甲公司知识库"
+        (local_vault / batch_kb.RECEIPT_REL).parent.mkdir(parents=True)
+        (local_vault / batch_kb.RECEIPT_REL).write_text(json.dumps({"build_id": "b-1", "published_at": "2026-12-09T10:00:00"}), encoding="utf-8")
+        (local_vault / "01_工作台").mkdir()
+        (local_vault / "01_工作台" / "首页.md").write_text("# 首页\n", encoding="utf-8")
+        return work, runs / "甲公司" / "02_初筛记录", root / "知识库" / "组" / local_vault.name, calls
+
+    def _no_package_sync(self):
+        from unittest import mock
+
+        def boom(*_a, **_k):
+            raise AssertionError("初筛记录不应被同步、撤回或重新链接")
+
+        real_run = subprocess.run
+
+        def guarded_run(cmd, *a, **k):
+            if any("kb_relink.py" in str(x) for x in cmd):
+                boom()
+            return real_run(cmd, *a, **k)
+
+        return [mock.patch.object(batch_kb, name, side_effect=boom)
+                for name in ("_sync_package_new_files", "_prune_package_removed_files", "_restore_package")] + [
+            mock.patch.object(batch_kb.subprocess, "run", side_effect=guarded_run),
+            mock.patch.object(batch_kb, "kb_stage", return_value={"stage": "done"}),
+        ]
+
+    def test_release_record_project_copies_vault_only(self) -> None:
+        import contextlib
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, record, target_vault, _ = self._released_record_project(root)
+            before = self._snapshot(record)
+            with contextlib.ExitStack() as stack:
+                for patch in self._no_package_sync():
+                    stack.enter_context(patch)
+                stack.enter_context(mock.patch.object(batch_kb, "_check_vault_links", return_value=(0, 0)))
+                self.assertEqual(batch_kb.main(["release", "--work-root", str(work), "--projects", "P-001", "--dry-run"]), 0)
+                self.assertFalse(target_vault.exists())
+                self.assertEqual(batch_kb.main(["release", "--work-root", str(work), "--projects", "P-001"]), 0)
+            receipt = json.loads((target_vault / batch_kb.RELEASE_RECEIPT_REL).read_text(encoding="utf-8"))
+            self.assertTrue(receipt["screen_record"])
+            self.assertEqual(Path(receipt["shared_package"]), record)
+            self.assertEqual(receipt["package_files_removed"], [])
+            self.assertTrue((target_vault / "01_工作台" / "首页.md").is_file())
+            self.assertEqual(self._snapshot(record), before)
+            self.assertEqual(batch_kb.load_tasks(work)["P-001"]["状态"], "已发布共享")
+            # Cleanup frees run/_working but never touches the record on the share.
+            self.assertEqual(batch_kb.main(["cleanup", "--work-root", str(work)]), 0)
+            self.assertEqual(self._snapshot(record), before)
+
+    def test_failed_first_release_keeps_record_and_unverified_record_blocks_release(self) -> None:
+        import contextlib
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, record, target_vault, _ = self._released_record_project(root)
+            before = self._snapshot(record)
+            links = iter([(0, 0), (2, 0)])  # fine locally, broken after copying to the share
+            with contextlib.ExitStack() as stack:
+                for patch in self._no_package_sync():
+                    stack.enter_context(patch)
+                stack.enter_context(mock.patch.object(batch_kb, "_check_vault_links", side_effect=lambda *_: next(links)))
+                with self.assertRaises(SystemExit) as ctx:
+                    batch_kb.main(["release", "--work-root", str(work), "--projects", "P-001"])
+            self.assertIn("断链", str(ctx.exception))
+            self.assertFalse(target_vault.exists())
+            self.assertEqual(self._snapshot(record), before)
+
+            os.environ["FAKE_CHECK"] = "fail"
+            self.addCleanup(os.environ.pop, "FAKE_CHECK", None)
+            with contextlib.ExitStack() as stack:
+                for patch in self._no_package_sync():
+                    stack.enter_context(patch)
+                stack.enter_context(mock.patch.object(batch_kb, "_check_vault_links", return_value=(0, 0)))
+                with self.assertRaises(SystemExit) as ctx2:
+                    batch_kb.main(["release", "--work-root", str(work), "--projects", "P-001"])
+            self.assertIn("没通过 check", str(ctx2.exception))
+            self.assertFalse(target_vault.exists())
 
 
 if __name__ == "__main__":

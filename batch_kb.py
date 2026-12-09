@@ -1724,10 +1724,10 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
         for pid in runnable:
             if tasks[pid]["状态"] != "已建库(本地)":
                 continue
-            if not profile.shared_vault_root or not profile.shared_package_root:
+            if not profile.shared_vault_root or not (profile.shared_package_root or profile.project_archive_root):
                 update_task(
                     work, tasks, pid, 状态="需人处理", 问题类别="发布配置缺失",
-                    需人处理=f"请先在 {profile_path} 填写 shared_vault_root 和 shared_package_root，再运行 release。",
+                    需人处理=f"请先在 {profile_path} 填写 shared_vault_root 和 project_archive_root（旧初筛包项目填 shared_package_root），再运行 release。",
                 )
                 continue
             try:
@@ -2014,11 +2014,16 @@ def _release_vault_lock(cfg: dict[str, Any], vault: Path) -> None:
 def _rollback_release(
     pid: str, target_vault: Path, vault_root: Path, vault_touched: bool,
     target_pkg: Path, pkg_bak: Path, pkg_root: Path, pkg_existed: bool, created: list[str], aliases_before: set[str],
+    keep_package: bool = False,
 ) -> None:
-    """Undo a failed first-time release; keep the package backup (and say where) if that fails."""
+    """Undo a failed first-time release; keep the package backup (and say where) if that fails.
+
+    keep_package: the in-place 02_初筛记录 was not made by this release, so it is never touched."""
     problems: list[str] = []
     try:
-        if pkg_existed:
+        if keep_package:
+            pass
+        elif pkg_existed:
             _restore_package(target_pkg, created, pkg_bak)
             # kb_relink.py may already have made 打开原件 shortcuts for this release's files.
             alias_dir = target_pkg / "审计记录" / "按知识库名字"
@@ -2028,7 +2033,7 @@ def _rollback_release(
                         f.unlink()
         elif target_pkg.exists():
             safe_rmtree(target_pkg, pkg_root)
-        if pkg_bak.exists():
+        if not keep_package and pkg_bak.exists():
             safe_rmtree(pkg_bak, pkg_root)
     except BaseException as exc:  # noqa: BLE001
         problems.append(f"初筛包未能完全恢复（{exc}），被覆盖/撤回文件的备份在 {pkg_bak}")
@@ -2058,6 +2063,10 @@ def _release_one(
     shared_vault_root = Path(profile.shared_vault_root)
     shared_pkg_root = Path(profile.shared_package_root)
     row, p = tasks[pid], proj_paths(cfg, pid)
+    # In-place record: already on the share under SEO-Runs, so nothing is copied, relinked or pruned.
+    record = bool(p["record"])
+    if not record and not profile.shared_package_root:
+        raise SystemExit(f"{pid} 用的是旧初筛包，发布前请在 storage-profile.json 填写 shared_package_root。")
     vault = staged_vault_of(cfg, pid)
     if not vault:
         raise SystemExit(f"{pid} 尚未生成本地知识库，无法发布。")
@@ -2070,20 +2079,26 @@ def _release_one(
     broken, wiki_broken = _check_vault_links(cfg, vault)
     if broken != 0 or wiki_broken != 0:
         raise SystemExit(f"{pid} 本地库仍有断链（原件 {broken} / Wiki {wiki_broken}），请修复后再发布。")
+    if record and not package_ok(cfg, pid, use_cache=False):
+        raise SystemExit(f"{pid} 的初筛记录 {p['package']} 没通过 check（{_record_problems(p) or '见 初筛说明.md'}），拒绝发布。")
 
     target_vault = shared_vault_root / vault.name
-    target_pkg = shared_pkg_root / f"{pid}_{safe_folder_name(row['公司名'])}_初筛包"
+    target_pkg = p["package"] if record else shared_pkg_root / f"{pid}_{safe_folder_name(row['公司名'])}_初筛包"
     canonical_pkg = to_canonical_path(target_pkg, profile)
     local_receipt = json.loads((vault / RECEIPT_REL).read_text(encoding="utf-8")) if (vault / RECEIPT_REL).is_file() else {}
     local_build_id = local_receipt.get("build_id") or ""
     local_pub_at = local_receipt.get("published_at") or ""
 
     if DRY_RUN:
-        print(f"[DRY-RUN] {pid}: 初筛包 {p['package']} -> {target_pkg} (链接规范化: {canonical_pkg})；知识库 -> {target_vault}")
+        if record:
+            print(f"[DRY-RUN] {pid}: 初筛记录已在共享盘 {canonical_pkg}（不复制）；知识库 -> {target_vault}")
+        else:
+            print(f"[DRY-RUN] {pid}: 初筛包 {p['package']} -> {target_pkg} (链接规范化: {canonical_pkg})；知识库 -> {target_vault}")
         return None
 
     target_vault.parent.mkdir(parents=True, exist_ok=True)
-    target_pkg.parent.mkdir(parents=True, exist_ok=True)
+    if not record:
+        target_pkg.parent.mkdir(parents=True, exist_ok=True)
 
     existing_receipt = target_vault / RELEASE_RECEIPT_REL
     old_kb_receipt = target_vault / RECEIPT_REL
@@ -2110,12 +2125,13 @@ def _release_one(
     # only touched after the vault publish succeeds, so a failed publish never leaves old pages pointing at new originals.
     # New vault: on any failure the folders this release created are removed again.
     pkg_bak = shared_pkg_root / f".bak_{pid}_{os.getpid()}"
-    if pkg_bak.exists():
+    if not record and pkg_bak.exists():
         safe_rmtree(pkg_bak, shared_pkg_root)
     pkg_existed = target_pkg.is_dir()
     alias_dir = target_pkg / "审计记录" / "按知识库名字"
-    aliases_before = {f.name for f in alias_dir.iterdir()} if alias_dir.is_dir() else set()
+    aliases_before = {f.name for f in alias_dir.iterdir()} if alias_dir.is_dir() and not record else set()
     created: list[str] = []
+    removed_files: list[str] = []
     vault_touched = False
     try:
         if is_existing:
@@ -2141,18 +2157,19 @@ def _release_one(
             vault_touched = True
             if not _acquire_vault_lock(cfg, target_vault, f"batch_kb release {pid}"):
                 raise SystemExit(f"无法获取共享库写锁：{target_vault}")
-        created = _sync_package_new_files(p["package"], target_pkg, None if is_existing else pkg_bak)
+        if not record:
+            created = _sync_package_new_files(p["package"], target_pkg, None if is_existing else pkg_bak)
 
-        # Relink vault file:// links to shared package (preferring canonical UNC when reachable locally, else relink local then rewrite UNC if needed)
-        relink_pkg_arg = canonical_pkg if Path(canonical_pkg).is_dir() else str(target_pkg)
-        relink_cmd = [
-            sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_relink.py")),
-            "--vault", str(target_vault), "--package", relink_pkg_arg,
-        ]
-        rel_proc = subprocess.run(relink_cmd, capture_output=True, text=True, encoding="utf-8",
-                                  env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
-        if rel_proc.returncode != 0:
-            raise SystemExit(f"{pid} 共享库链接修复失败：{rel_proc.stderr or rel_proc.stdout}")
+            # Relink vault file:// links to shared package (preferring canonical UNC when reachable locally, else relink local then rewrite UNC if needed)
+            relink_pkg_arg = canonical_pkg if Path(canonical_pkg).is_dir() else str(target_pkg)
+            relink_cmd = [
+                sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_relink.py")),
+                "--vault", str(target_vault), "--package", relink_pkg_arg,
+            ]
+            rel_proc = subprocess.run(relink_cmd, capture_output=True, text=True, encoding="utf-8",
+                                      env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+            if rel_proc.returncode != 0:
+                raise SystemExit(f"{pid} 共享库链接修复失败：{rel_proc.stderr or rel_proc.stdout}")
 
         sb, sw = _check_vault_links(cfg, target_vault)
         if sb != 0 or sw != 0:
@@ -2160,7 +2177,7 @@ def _release_one(
 
         # If mapped drive was used during relink while canonical UNC differs (e.g. K: -> \\fileserver\kb-share),
         # normalize file:// URI prefix so every teammate can open originals regardless of drive letter.
-        if canonical_pkg != relink_pkg_arg:
+        if not record and canonical_pkg != relink_pkg_arg:
             scripts_dir = Path(cfg["skills_dir"]) / "compile-enterprise-knowledge" / "scripts"
             if str(scripts_dir) not in sys.path:
                 sys.path.insert(0, str(scripts_dir))
@@ -2171,7 +2188,8 @@ def _release_one(
             keep_receipt(target_vault, changed, False)
 
         # Withdrawn files leave the shared package only after vault publish + relink + 0 broken links succeed.
-        removed_files = _prune_package_removed_files(p["package"], target_pkg, None if is_existing else pkg_bak)
+        if not record:
+            removed_files = _prune_package_removed_files(p["package"], target_pkg, None if is_existing else pkg_bak)
 
         v_cfg_path = target_vault / "05_数据与审核/70_构建状态/kb-config.json"
         v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
@@ -2190,6 +2208,7 @@ def _release_one(
             "shared_vault": str(target_vault),
             "shared_package": str(target_pkg),
             "canonical_package": canonical_pkg,
+            "screen_record": record,
             "broken_links": sb,
             "wiki_broken": sw,
             # Files the shared package dropped because the new package no longer holds them.
@@ -2204,9 +2223,10 @@ def _release_one(
                 "撤回的原件尚未从共享初筛包删除），排除问题后重跑 release 会从断点补完。")
         else:
             _rollback_release(pid, target_vault, shared_vault_root, vault_touched,
-                              target_pkg, pkg_bak, shared_pkg_root, pkg_existed, created, aliases_before)
+                              target_pkg, pkg_bak, shared_pkg_root, pkg_existed, created, aliases_before,
+                              keep_package=record)
         raise
-    if pkg_bak.exists():
+    if not record and pkg_bak.exists():
         safe_rmtree(pkg_bak, shared_pkg_root)
 
     reg_dir = profile.resolved_registry_dir()
@@ -2248,8 +2268,8 @@ def cmd_release(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, 
     work = Path(cfg["work_root"])
     profile_path = Path(args.storage_profile).resolve() if getattr(args, "storage_profile", "") else Path(cfg["storage_profile"])
     profile: StorageProfile = load_storage_profile(profile_path)
-    if not profile.shared_vault_root or not profile.shared_package_root:
-        raise SystemExit(f"请先在 {profile_path} 填写 shared_vault_root 和 shared_package_root。")
+    if not profile.shared_vault_root or not (profile.shared_package_root or profile.project_archive_root):
+        raise SystemExit(f"请先在 {profile_path} 填写 shared_vault_root 和 project_archive_root（旧初筛包项目填 shared_package_root）。")
 
     batch_arg = getattr(args, "batch_id", "")
     allowed_pids = set(selected_pids(tasks, set(), batch_arg, include_skipped=False))
