@@ -15,17 +15,16 @@
 
 ---
 
-## 一口气安装 / 更新（3 件套）
+## 一口气安装 / 更新（2 件套）
 
 无需一个一个下载仓库，直接把下面这段发给 AI（Codex / Claude Code / WorkBuddy）即可一口气装好或更新到最新版：
 
 ```text
-帮我一口气安装或更新「批量建库 3 件套」Skill 到我的本地 skills 目录（只管安装和更新，先不要跑任何项目）：
+帮我一口气安装或更新「批量建库 2 件套」Skill 到我的本地 skills 目录（只管安装和更新，先不要跑任何项目）：
 1. batch-kb：https://github.com/anaisyli/batch-kb
-2. prepare-seo-knowledge-materials：https://github.com/anaisyli/prepare-seo-knowledge-materials
-3. compile-enterprise-knowledge：https://github.com/anaisyli/compile-enterprise-knowledge
+2. compile-enterprise-knowledge：https://github.com/anaisyli/compile-enterprise-knowledge
 
-逐个处理：如果本机还没装就克隆/下载进去；如果已经是 git 仓库就 git pull --ff-only；如果是以前直接下载的文件夹（非 git）就从对应 GitHub 仓库拉取最新版覆盖更新。完成后汇报 3 个 Skill 各自的状态；若离线或某一项失败，提醒我即可。
+逐个处理：如果本机还没装就克隆/下载进去；如果已经是 git 仓库就 git pull --ff-only；如果是以前直接下载的文件夹（非 git）就从对应 GitHub 仓库拉取最新版覆盖更新。完成后汇报 2 个 Skill 各自的状态；若离线或某一项失败，提醒我即可。
 ```
 
 ---
@@ -55,7 +54,7 @@
 ### 发完上面这 1 句后，平时怎么操作？
 
 1. **原始资料放哪怎么选？**
-   - **放共享盘 `K:\原始资料\<项目>\`（推荐）**：原件只读不复制，同共享盘内通过硬链接一键“打开原件”且不占额外空间；后续客户补充资料直接放进日期子文件夹重跑即可。
+   - **放共享盘 `K:\原始资料\<项目>\`（推荐）**：原件只读不复制，同共享盘内通过硬链接一键“打开原件”且不占额外空间；业务员带回的邮箱初筛包（文件夹或 `.zip`）也可以直接放进原始资料文件夹里，程序会自动识别隔离（绝不误扫 `E-排除\`）并在建库时自动并入。
    - **放自己电脑里**：把本机资料总目录填到 `原始资料位置` 即可；程序会提示这是本机路径，并为入库文档在 `SEO-Runs\<项目>\02_初筛记录\审计记录\按知识库名字\` 自动留快捷副本，不影响团队查阅。
 2. **只勾 1 次网页**：AI 递给你《批次确认与D类勾选页.html》，双击打开选好各项目走 **极速版（默认）** 或 **完整版**、批量勾选 D 类去留，点导出 `batch-approval.json` 发回给 AI；之后就不用管了，直接等最终成功/失败报告。
 3. **跑了一半要下班 / 电脑要关机怎么办？**

@@ -305,7 +305,7 @@ def assign_project_folders(work: Path, tasks: dict[str, dict[str, str]], profile
 
 def default_skills_dir() -> Path:
     for candidate in (Path.home() / ".codex" / "skills", Path.home() / ".agents" / "skills", HERE.parent):
-        if (candidate / "prepare-seo-knowledge-materials" / "SKILL.md").is_file():
+        if (candidate / "compile-enterprise-knowledge" / "SKILL.md").is_file():
             return candidate.resolve()
     return (Path.home() / ".codex" / "skills").resolve()
 
@@ -1158,9 +1158,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     check(sys.version_info >= (3, 10), f"Python {sys.version.split()[0]}", "需要 Python 3.10+")
     agent = (cfg.get("agent_cmd") or DEFAULT_AGENT)[0]
     check(bool(shutil.which(agent) or Path(agent).is_file()), f"找到 Agent CLI：{agent}", f"找不到 {agent}")
-    for skill in ("prepare-seo-knowledge-materials", "compile-enterprise-knowledge"):
-        check((Path(cfg["skills_dir"]) / skill / "SKILL.md").is_file(), f"Skill {skill}", f"{cfg['skills_dir']} 下缺少 {skill}")
     profile = load_storage_profile(Path(cfg["storage_profile"]))
+    required_skills = ["compile-enterprise-knowledge"]
+    if not profile.project_archive_root:
+        required_skills.insert(0, "prepare-seo-knowledge-materials")
+    for skill in required_skills:
+        check((Path(cfg["skills_dir"]) / skill / "SKILL.md").is_file(), f"Skill {skill}", f"{cfg['skills_dir']} 下缺少 {skill}")
     if profile.project_archive_root:
         check(skill_script(cfg, "compile-enterprise-knowledge", "screen_sources.py").is_file(),
               "compile-enterprise-knowledge 支持轻量初筛（screen_sources.py）",
