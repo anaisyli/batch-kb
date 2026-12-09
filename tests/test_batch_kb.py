@@ -1690,6 +1690,40 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             self.assertIn("没通过 check", str(ctx2.exception))
             self.assertFalse(target_vault.exists())
 
+    def test_init_infers_share_root_and_group_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            share = Path(tmp) / "new_share"
+            raw_root = share / "原始资料" / "批量测试-九组"
+            (raw_root / "P-001_示例公司").mkdir(parents=True)
+            (raw_root / "P-001_示例公司" / "a.txt").write_text("hello", encoding="utf-8")
+
+            # 1. Empty share (only 原始资料 exists) + --group 九组 -> infers SEO-Runs & 知识库\九组
+            work1 = Path(tmp) / "work1"
+            self.assertEqual(batch_kb.main([
+                "init", "--work-root", str(work1), "--raw-root", str(raw_root), "--group", "九组",
+            ]), 0)
+            prof1 = storage_utils.load_storage_profile(work1 / batch_kb.STORAGE_PROFILE_NAME)
+            self.assertEqual(Path(prof1.project_archive_root), share / "SEO-Runs")
+            self.assertEqual(Path(prof1.shared_vault_root), share / "知识库" / "九组")
+
+            # 2. Only --raw-root (no --group / --vault-root / --runs-root) on empty 知识库 -> defaults to 知识库
+            work2 = Path(tmp) / "work2"
+            self.assertEqual(batch_kb.main([
+                "init", "--work-root", str(work2), "--raw-root", str(raw_root),
+            ]), 0)
+            prof2 = storage_utils.load_storage_profile(work2 / batch_kb.STORAGE_PROFILE_NAME)
+            self.assertEqual(Path(prof2.project_archive_root), share / "SEO-Runs")
+            self.assertEqual(Path(prof2.shared_vault_root), share / "知识库")
+
+            # 3. Existing single group folder under 知识库 -> automatically reused when --group omitted
+            (share / "知识库" / "联网test").mkdir(parents=True)
+            work3 = Path(tmp) / "work3"
+            self.assertEqual(batch_kb.main([
+                "init", "--work-root", str(work3), "--raw-root", str(raw_root),
+            ]), 0)
+            prof3 = storage_utils.load_storage_profile(work3 / batch_kb.STORAGE_PROFILE_NAME)
+            self.assertEqual(Path(prof3.shared_vault_root), share / "知识库" / "联网test")
+
 
 if __name__ == "__main__":
     unittest.main()

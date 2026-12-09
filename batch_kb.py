@@ -917,6 +917,32 @@ def run_pool(pids: list[str], worker, workers: int) -> None:
             future.result()
 
 
+RAW_CONTAINER_NAMES = {"原始资料", "原始文件"}
+
+
+def infer_share_root(raw_root: str, profile: StorageProfile) -> Path | None:
+    """When raw_root sits inside a 原始资料/原始文件 folder, its parent is the shared root."""
+    if not raw_root:
+        return None
+    canonical = to_canonical_path(raw_root, profile)
+    p = Path(canonical)
+    for cand in (p, *p.parents):
+        if cand.name in RAW_CONTAINER_NAMES and cand.parent != cand:
+            return cand.parent
+    return None
+
+
+def default_vault_root_under(share_root: Path, group: str = "") -> Path:
+    kb_root = share_root / "知识库"
+    if group.strip():
+        return kb_root / group.strip()
+    if kb_root.is_dir():
+        groups = sorted(d for d in kb_root.iterdir() if d.is_dir() and not d.name.startswith((".", "_")))
+        if len(groups) == 1:
+            return groups[0]
+    return kb_root
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     work = Path(args.work_root or default_work_root()).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -931,35 +957,46 @@ def cmd_init(args: argparse.Namespace) -> int:
     drive_maps = getattr(args, "drive_map", None) or []
     vault_root = (getattr(args, "vault_root", "") or "").strip()
     runs_root = (getattr(args, "runs_root", "") or "").strip()
+    group = (getattr(args, "group", "") or "").strip()
     if shared_root:
         print("提示：--shared-root 是旧参数（配置 01_Obsidian知识库 / 02_初筛包归档 / 03_批量建库记录 旧布局）。"
-              f"新布局请改用 --vault-root <知识库分组目录> --runs-root <项目档案目录，默认 {DEFAULT_RUNS_ROOT}>。")
-    if shared_root or drive_maps or vault_root or runs_root:
-        profile = load_storage_profile(profile_path if profile_path.is_file() else None)
+              f"新布局请改用 --vault-root <知识库分组目录>（或 --group <分组名>）--runs-root <项目档案目录，默认同盘 SEO-Runs>。")
+    profile = load_storage_profile(profile_path if profile_path.is_file() else None)
+    for item in drive_maps:
+        if "=" in item:
+            drv, target = item.split("=", 1)
+            drv = drv.strip().rstrip("\\/")
+            if len(drv) == 1 and drv.isalpha():
+                drv += ":"
+            if drv and target.strip():
+                profile.drive_mappings[drv.upper()] = target.strip().rstrip("\\/")
+    inferred_root = infer_share_root(args.raw_root, profile) if (args.raw_root and not shared_root) else None
+    if shared_root or drive_maps or vault_root or runs_root or group or inferred_root:
         if shared_root:
             sroot = Path(shared_root)
             profile.shared_vault_root = str(sroot / "01_Obsidian知识库")
             profile.shared_package_root = str(sroot / "02_初筛包归档")
             profile.shared_batch_reports_root = str(sroot / "03_批量建库记录")
             profile.shared_registry_dir = str(sroot / "_hub" / "registry")
-        for item in drive_maps:
-            if "=" in item:
-                drv, target = item.split("=", 1)
-                drv = drv.strip().rstrip("\\/")
-                if len(drv) == 1 and drv.isalpha():
-                    drv += ":"
-                if drv and target.strip():
-                    profile.drive_mappings[drv.upper()] = target.strip().rstrip("\\/")
-        if vault_root or runs_root:
+        if not shared_root and (vault_root or runs_root or group or inferred_root):
+            if vault_root and inferred_root and not any(ch in vault_root for ch in ("\\", "/", ":")):
+                vault_root = str(inferred_root / "知识库" / vault_root)
+            elif not vault_root and (group or inferred_root) and not profile.shared_vault_root:
+                if inferred_root is None:
+                    raise SystemExit("指定了 --group，但无法从 --raw-root 推导共享盘根目录，请改用 --vault-root <完整路径>。")
+                vault_root = str(default_vault_root_under(inferred_root, group))
+            elif not vault_root and group and inferred_root:
+                vault_root = str(default_vault_root_under(inferred_root, group))
             if not vault_root and not profile.shared_vault_root:
-                raise SystemExit("新布局需要 --vault-root <知识库分组目录>（如 K:\\知识库\\联网test）。")
+                raise SystemExit("新布局需要 --vault-root <知识库分组目录>（如 K:\\知识库\\联网test），或把原始资料放在 <共享盘>\\原始资料\\ 下自动推导。")
             if vault_root:
                 profile.shared_vault_root = to_shared_unc(vault_root, profile, "知识库分组目录")
-            profile.project_archive_root = to_shared_unc(runs_root or profile.project_archive_root or DEFAULT_RUNS_ROOT,
+            default_runs = str(inferred_root / "SEO-Runs") if inferred_root else DEFAULT_RUNS_ROOT
+            profile.project_archive_root = to_shared_unc(runs_root or profile.project_archive_root or default_runs,
                                                          profile, "项目档案目录")
         save_storage_profile(profile_path, profile)
     elif not profile_path.is_file():
-        save_storage_profile(profile_path, load_storage_profile(None))
+        save_storage_profile(profile_path, profile)
 
     cfg_path = work / CONFIG_NAME
     if not cfg_path.is_file():
@@ -2361,8 +2398,9 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--skills-dir", default="")
     p_init.add_argument("--storage-profile", default="")
     p_init.add_argument("--shared-root", default="", help="旧参数：共享盘根目录（配置 01_Obsidian知识库 / 02_初筛包归档 / 03_批量建库记录 旧布局）")
-    p_init.add_argument("--vault-root", default="", help="知识库分组目录，如 K:\\知识库\\联网test（存为 UNC）")
-    p_init.add_argument("--runs-root", default="", help=f"项目档案目录（默认 {DEFAULT_RUNS_ROOT}，存为 UNC），初筛记录放在 <项目文件夹>\\{RECORD_DIR}")
+    p_init.add_argument("--vault-root", default="", help="知识库分组目录（可填完整路径或分组短名，不填则从 原始资料 同盘自动推导）")
+    p_init.add_argument("--group", default="", help="知识库分组名（如 九组），配合 原始资料 同盘自动拼出 <共享盘>\\知识库\\<分组名>")
+    p_init.add_argument("--runs-root", default="", help=f"项目档案目录（不填则优先用同盘 SEO-Runs，否则 {DEFAULT_RUNS_ROOT}）")
     p_init.add_argument("--drive-map", action="append", default=[], help="盘符映射，如 K:=\\\\fileserver\\kb-share（可重复）")
 
     for name, text in (

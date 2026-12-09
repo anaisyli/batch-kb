@@ -21,7 +21,7 @@ description: 面向优化师的批量建库助手（调用 compile-enterprise-kn
   - `SEO-Runs\<项目文件夹>\02_初筛记录\`：新项目的初筛记录目录（含 `初筛清单.csv`、`初筛说明.md`、`初筛设置.json`、仅含文档类压缩包的 `解压\`、以及 `审计记录\按知识库名字\` 硬链接别名；不再复制整包原件）。
   - `SEO-Runs\_批量建库记录\<YYYY-MM-DD_HHMM_提交人>\`：批次确认网页、`batch-approval.json`、阶段 1 汇总表、批量建库报告与发布记录。
   - `知识库\<分组>\P-xxx_<公司>知识库\`：发布后的 Obsidian 知识库（内含 `05_数据与审核/10_确认网页与反馈/`）。
-  - 初始化时传入 `--vault-root <知识库分组目录>` 和 `--runs-root <项目档案目录，默认 K:\SEO-Runs>`（映射盘符会自动规范为 UNC；换不出 UNC 的映射盘符直接报错停止，纯本机路径给警告后允许继续）。旧参数 `--shared-root` 仅保留兼容旧包项目，新项目不再使用。
+  - 初始化时**最少只需传 `--raw-root <原始资料目录>`**（外加可选 `--group <分组名>`）：只要原始资料位于 `<共享盘>\原始资料\...` 下，程序会自动推导同盘 `<共享盘>\SEO-Runs` 和 `<共享盘>\知识库\<分组>`（不传 `--group` 时若 `知识库\` 下只有 1 个现成分组则自动沿用，否则用 `知识库\`），不存在的目录会在运行时自动新建；也可显式传 `--vault-root` / `--runs-root` 覆盖。映射盘符自动规范为 UNC，换不出 UNC 的映射盘符直接报错停止，纯本机路径给警告后允许继续。旧参数 `--shared-root` 仅保留兼容旧包项目，新项目不再使用。
 - **前置检查**：执行前确认本机已安装 [compile-enterprise-knowledge](https://github.com/anaisyli/compile-enterprise-knowledge)（且含 `scripts/screen_sources.py`），必要时运行 `python batch_kb.py doctor` 自检。
 
 ## 执行流程（1 次人工确认，其余全自动）
