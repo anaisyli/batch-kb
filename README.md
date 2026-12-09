@@ -36,7 +36,7 @@
 ```text
 使用 $batch-kb 帮我批量整理并建库：
 - 原始资料位置：<放着多个客户资料文件夹的总目录，如 K:\原始资料\批量测试-九组>
-- 知识库分组：<可选，只写分组名如 九组 或 联网test；不写就按同盘 知识库\ 自动沿用或默认新建>
+- 知识库分组：<可选，只写分组名如 九组 或 示例库；不写就按同盘 知识库\ 自动沿用或默认新建>
 - 我的名字：<你的名字>
 - 项目官网：<可选；留空或删掉，AI 会自己找>
 
@@ -81,18 +81,18 @@
 
 ```json
 {
-  "shared_vault_root": "\\\\100.115.130.127\\onlytest1\\知识库\\联网test",
-  "project_archive_root": "\\\\100.115.130.127\\onlytest1\\SEO-Runs",
-  "shared_batch_reports_root": "\\\\100.115.130.127\\onlytest1\\SEO-Runs\\_批量建库记录",
+  "shared_vault_root": "\\\\192.0.2.10\\example-share\\知识库\\示例库",
+  "project_archive_root": "\\\\192.0.2.10\\example-share\\SEO-Runs",
+  "shared_batch_reports_root": "\\\\192.0.2.10\\example-share\\SEO-Runs\\_批量建库记录",
   "drive_mappings": {
-    "K:": "\\\\100.115.130.127\\onlytest1"
+    "K:": "\\\\192.0.2.10\\example-share"
   },
   "max_reducto_pages_per_batch": 500,
   "max_reducto_pages_per_project": 200
 }
 ```
 
-即使优化师本机环境里把共享目录映射成了 `K:`、`Z:` 等不同盘符，所有落盘路径（初筛清单、任务表、知识库链接）都会自动规范化为 `\\100.115.130.127\onlytest1\...` 标准 UNC 路径，保证全团队同事无论有没有映射盘符，都能直接点开原件。盘符先按 `drive_mappings` 转换，查不到再问 Windows；换不出 UNC 的映射盘符会报错停止，避免写入只在本机有效的盘符。
+即使优化师本机环境里把共享目录映射成了 `K:`、`Z:` 等不同盘符，所有落盘路径（初筛清单、任务表、知识库链接）都会自动规范化为 `\\192.0.2.10\example-share\...` 标准 UNC 路径，保证全团队同事无论有没有映射盘符，都能直接点开原件。盘符先按 `drive_mappings` 转换，查不到再问 Windows；换不出 UNC 的映射盘符会报错停止，避免写入只在本机有效的盘符。
 
 ---
 

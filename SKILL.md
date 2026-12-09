@@ -16,7 +16,7 @@ description: 面向优化师的批量建库助手（调用 compile-enterprise-kn
 - **本机工作区自动选定（不用用户自己起名或填路径）**：
   - 所有子命令的 `--work-root` 均可省略，默认调用 `default_work_root()`（Windows 下若 `D:` 为本机固定硬盘则自动用 `D:\KB-Batch\workspace`，否则用 `%LOCALAPPDATA%\batch-kb\workspace`；Linux/macOS 用 `~/.local/share/batch-kb/workspace`）。
   - **严禁**把工作区建在共享盘或网络盘上；临时跑批与临时运行目录始终留在本机固定硬盘。
-- **共享盘目标目录布局（统一落盘为 UNC 路径，如 `\\100.115.130.127\onlytest1\...`）**：
+- **共享盘目标目录布局（统一落盘为 UNC 路径，如 `\\192.0.2.10\example-share\...`）**：
   - `原始资料\<项目>\`：客户原件（严格只读；后续补充资料按日期子文件夹放入）。
   - `SEO-Runs\<项目文件夹>\02_初筛记录\`：新项目的初筛记录目录（含 `初筛清单.csv`、`初筛说明.md`、`初筛设置.json`、仅含文档类压缩包的 `解压\`、以及 `审计记录\按知识库名字\` 硬链接别名；不再复制整包原件）。
   - `SEO-Runs\_批量建库记录\<YYYY-MM-DD_HHMM_提交人>\`：批次确认网页、`batch-approval.json`、阶段 1 汇总表、批量建库报告与发布记录。
@@ -29,7 +29,7 @@ description: 面向优化师的批量建库助手（调用 compile-enterprise-kn
 1. **初始化与批量预检（不改源文件，遇卡跳过继续）**：
    - 若项目文件夹命名不规则，先由 Agent 生成 `--csv projects.csv`，再运行：
      `python batch_kb.py init --raw-root <原始资料目录> --vault-root <知识库分组目录> --runs-root <项目档案目录，默认 K:\SEO-Runs> [--drive-map K:=\\server\share]`（或 `--csv projects.csv`；同工作区遇到同编号却指向不同原始资料路径时自动报错拦截）。`tasks.csv` 会自动维护「项目文件夹」列并按公司名/原目录名匹配 `SEO-Runs` 下已有文件夹（多候选时标「需人处理」）。每次 `init` 都会生成一个**导入批次编号**（如 `20261209-1230`）；之后的 `prep` / `build` / `report` / `cleanup` / `status` 默认只处理最近一批。
-   - 运行 `python batch_kb.py prep --submitted-by "<提交人姓名>"`：脚本先调用 `screen_sources.py scan` 在 `SEO-Runs\<项目文件夹>\02_初筛记录` 完成确定性扫描与压缩包处理（若同目录存在旧 `02_初筛包*` 自动传 `--legacy-package` 沿用旧编号），再合并一次 Agent 轮次完成轻量初筛复核（`brief` / 按需 `sniff` / `apply` / `check`）+ 阶段 1 预检与官网核实，输出 `reports/批次确认与D类勾选页.html`（含每个项目的 A/D/E 初筛计数与 `初筛说明.md` 链接）并自动同步到 `SEO-Runs\_批量建库记录\<批次>\`。
+   - 运行 `python batch_kb.py prep --submitted-by "<提交人姓名>"`：脚本先调用 `screen_sources.py scan` 在 `SEO-Runs\<项目文件夹>\02_初筛记录` 完成确定性扫描与压缩包处理（若同目录存在旧 `02_初筛包*` 自动传 `--legacy-package` 沿用旧编号），再完成轻量初筛复核、阶段 1 预检与官网核实。Windows 共享盘项目由父进程生成本地简表、回写决定、校验并核算页数，AI 在本地分两轮复核简表和计划。仅凭文件名无法判断的条目标为 D，交给勾选页确认，输出 `reports/批次确认与D类勾选页.html`（含每个项目的 A/D/E 初筛计数与 `初筛说明.md` 链接）并自动同步到 `SEO-Runs\_批量建库记录\<批次>\`。
    - **在此停下 1 次**：把 `reports/批次确认与D类勾选页.html` 路径交给用户，等待用户选好 **极速版（默认）** / **完整版**、**各项目官网（用候选 / 改填 / 不抓）** 与 D 类去留后发回 `batch-approval.json`。
 2. **批量建库 + 自动发布共享目录 + 自动清理临时文件 + 同步批次报告**：
    - 收到 `batch-approval.json` 后运行：

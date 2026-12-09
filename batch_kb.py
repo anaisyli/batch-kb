@@ -625,7 +625,10 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
     skills_dir = str(Path(cfg["skills_dir"]).resolve())
     staged_root = str(Path(cfg["staged_vault_root"]).resolve())
 
-    if agent_type == "codex":
+    local_review = label in {"review_brief", "review_plan"}
+    if agent_type == "codex" and local_review:
+        cmd = base_cmd + ["-C", str(p["base"]), "--output-schema", str(schema), "-o", str(result_file), "-"]
+    elif agent_type == "codex":
         cmd = base_cmd + [
             "-C", str(p["base"]),
             "--add-dir", raw_dir,
@@ -988,7 +991,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             elif not vault_root and group and inferred_root:
                 vault_root = str(default_vault_root_under(inferred_root, group))
             if not vault_root and not profile.shared_vault_root:
-                raise SystemExit("新布局需要 --vault-root <知识库分组目录>（如 K:\\知识库\\联网test），或把原始资料放在 <共享盘>\\原始资料\\ 下自动推导。")
+                raise SystemExit("新布局需要 --vault-root <知识库分组目录>（如 K:\\知识库\\示例库），或把原始资料放在 <共享盘>\\原始资料\\ 下自动推导。")
             if vault_root:
                 profile.shared_vault_root = to_shared_unc(vault_root, profile, "知识库分组目录")
             default_runs = str(inferred_root / "SEO-Runs") if inferred_root else DEFAULT_RUNS_ROOT
@@ -1353,13 +1356,78 @@ def run_screen_scan(cfg: dict[str, Any], pid: str, row: dict[str, str], p: dict[
         return True, ""
     log(f"{pid} [scan] 轻量初筛：{row['原始资料']} -> {p['package']}")
     data, err = run_json(cmd, timeout=int(cfg.get("round_timeout_minutes", 180)) * 60)
-    if not data:
-        return False, err or "screen_sources.py scan 没有输出结果"
+    if not isinstance(data, dict) or not data or data.get("error"):
+        return False, str(data.get("error") if isinstance(data, dict) and data.get("error") else err or "screen_sources.py scan 没有输出结果")
     p["working"].mkdir(parents=True, exist_ok=True)
     (p["working"] / "screen-scan.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     note = f"初筛：A {data.get('A', 0)} / D {data.get('D', 0)} / E {data.get('E', 0)}，沿用旧编号 {data.get('legacy_matched', 0)}"
     log(f"{pid} [scan] {note}")
     return True, note
+
+
+def review_shared_record(cfg, pid, row, p):
+    """The parent owns SMB access. The two reviewer rounds only use local files."""
+    brief = p["working"] / "screen-brief.md"
+    decisions = p["working"] / "screen-decisions.jsonl"
+    build = p["run"] / BUILD_DIR
+    config = p["run"] / "kb-config.json"
+    screen = [sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "screen_sources.py"))]
+    kb = [sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_next.py"))]
+    record_args = ["--record", str(p["package"])]
+
+    def execute(cmd):
+        data, err = run_json(cmd, timeout=int(cfg.get("round_timeout_minutes", 180)) * 60)
+        if not isinstance(data, dict) or not data or data.get("error") or data.get("problems"):
+            raise ValueError(err or str(data))
+        return data
+
+    pending_card = p["working"] / "stage1-card.pending.md"
+    try:
+        p["working"].mkdir(parents=True, exist_ok=True)
+        p["card"].unlink(missing_ok=True)
+        pending_card.unlink(missing_ok=True)
+        decisions.unlink(missing_ok=True)
+        digest = record_digest(p["package"])
+        execute(screen + ["brief", *record_args, "--out", str(brief)])
+        review = run_agent(cfg, pid, row, "review_brief",
+            f"只读本地初筛简表 {brief}，按文件名和目录复核，授权资料默认纳入，拿不准的标 D。"
+            f"把改判写到 {decisions}，每行 JSON 含 item_id, decision (A/D/E), reason_code, reason_note。"
+            "无需改判也要生成空文件。不要打开共享盘。"+ UNATTENDED)
+        if review["status"] != "done":
+            return review
+        if not decisions.is_file() or digest != record_digest(p["package"]):
+            raise ValueError("缺少本轮复核结果或共享盘登记表已变更，请重新预检")
+        if decisions.stat().st_size:
+            execute(screen + ["apply", *record_args, "--decisions", str(decisions)])
+        if execute(screen + ["check", *record_args]).get("verified") is not True:
+            raise ValueError("共享盘初筛记录未通过校验")
+        execute(screen + ["summary", *record_args])
+        p["run"].mkdir(parents=True, exist_ok=True)
+        if not config.exists():
+            config.write_text(json.dumps({"project_id": pid, "company": row["公司名"],
+                "website": row.get("官网", ""), "owner": row["负责人"]}, ensure_ascii=False), encoding="utf-8")
+        execute(kb + ["plan", "--package", str(p["package"]), "--out", str(p["run"]), "--config", str(config), "--json"])
+        d_file = build / "d-decisions.jsonl"
+        d_file.unlink(missing_ok=True)
+        review = run_agent(cfg, pid, row, "review_plan",
+            f"只使用本地阶段1计划 {build / 'stage1-plan.json'} 和 {brief}。项目模式 {row.get('模式') or '极速版'}。"
+            f"对全部 d_undecided 写入 {d_file}，每行 JSON 含 item_id, decision (keep/drop/ask_client), reason。"
+            f"将含逐文件分流、D类建议和待处理事项的确认卡写入 {pending_card}。"
+            f"如未提供官网（当前值 {row.get('官网') or '无'}），根据本地证据或公开搜索写 {build / WEBSITE_CANDIDATE}，"
+            "字段 candidate_url, source, evidence, verified_in_materials。不要自行授权、提取或访问共享盘。" + UNATTENDED)
+        if review["status"] != "done":
+            return review
+        preview = execute(kb + ["apply-plan", "--dry-run", "--out", str(p["run"]), "--config", str(config)]
+                          + (["--d-decisions", str(d_file)] if d_file.is_file() else [])
+                          + mode_flag_for(row.get("模式") or "极速版").split())
+        if preview.get("d_still_undecided") or not pending_card.is_file():
+            raise ValueError("D 类建议或本轮确认卡不完整")
+        with pending_card.open("a", encoding="utf-8") as fh:
+            fh.write("\n预演页数：" + json.dumps(preview["effective_pages"], ensure_ascii=False) + "\n")
+        pending_card.replace(p["card"])
+        return review
+    except (OSError, ValueError, KeyError) as exc:
+        return {"status": "need_human", "summary": "共享盘预检未完成", "human_action": str(exc)}
 
 
 def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, submitter: str, do_plan: bool) -> None:
@@ -1425,7 +1493,13 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
             update_task(work, tasks, pid, 状态="需人处理", 问题类别="授权", 需人处理="任务清单缺少负责人，无法进入阶段 1")
             return
 
-    if p["record"]:
+    shared = any(Path(path).resolve().as_posix().startswith("//") for path in (raw_dir, p["package"]))
+    if p["record"] and shared:
+        if DRY_RUN:
+            log(f"{pid} [prep] 演示模式：生成本地简表 → AI 复核 → 父进程回写、校验及预检 → AI 制卡 → 父进程核算页数")
+            return
+        res = review_shared_record(cfg, pid, row, p)
+    elif p["record"]:
         res = run_agent(cfg, pid, row, "screen_plan", screen_plan_prompt(cfg, row, p))
     else:
         res = run_agent(cfg, pid, row, "plan", plan_prompt(cfg, row, p))

@@ -27,7 +27,7 @@ MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024  # 20 GB safety headroom
 class StorageProfile:
     """Storage-agnostic destination config (Windows SMB/UNC, NAS, or Linux mount)."""
 
-    shared_vault_root: str = ""  # 知识库分组目录，如 \\server\share\知识库\联网test
+    shared_vault_root: str = ""  # 知识库分组目录，如 \\server\share\知识库\示例库
     shared_package_root: str = ""  # 只给旧初筛包发布用
     shared_batch_reports_root: str = ""
     project_archive_root: str = ""  # 项目档案目录（SEO-Runs）；有值时新项目走原位初筛记录
