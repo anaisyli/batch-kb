@@ -1362,6 +1362,227 @@ class InPlaceRecordTests(unittest.TestCase):
             batch_kb.assign_project_folders(work, again, profile, ["P-002"])
             self.assertEqual(again["P-002"]["项目文件夹"], "深圳伟创知识库")
 
+    # ---- 原位初筛记录：prep ----
+
+    FAKE_SCREEN = r'''
+import csv, hashlib, json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+cmd = args[0]
+def opt(name):
+    vals = [args[i + 1] for i, a in enumerate(args) if a == name]
+    return vals[0] if vals else ""
+rec = Path(opt("--record"))
+with open(os.environ["FAKE_CALLS"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"cmd": cmd, "argv": args}, ensure_ascii=False) + "\n")
+if cmd == "scan":
+    src = Path(opt("--source"))
+    rec.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for f in sorted(src.rglob("*")):
+        if f.is_file():
+            rel = f.relative_to(src).as_posix()
+            tmp = f.name.startswith("~$")
+            rows.append({"编号": "src-" + hashlib.sha256(rel.casefold().encode()).hexdigest()[:16], "根目录": "R1",
+                         "相对位置": rel, "文件名": f.name, "类别": "E" if tmp else "A",
+                         "原因代码": "temp_file" if tmp else "default"})
+    rows.append({"编号": "src-order", "根目录": "R1", "相对位置": "x/PI-001.pdf", "文件名": "PI-001.pdf", "类别": "E", "原因代码": "order_finance"})
+    rows.append({"编号": "src-dddd", "根目录": "R1", "相对位置": "x/a.rar", "文件名": "a.rar", "类别": "D", "原因代码": "unsupported_archive"})
+    with (rec / "初筛清单.csv").open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    (rec / "初筛设置.json").write_text(json.dumps({"schema": "screen-record.v1", "roots": {"R1": str(src)}}, ensure_ascii=False), encoding="utf-8")
+    (rec / "初筛说明.md").write_text("# 初筛说明\n", encoding="utf-8")
+    print(json.dumps({"files": len(rows), "A": sum(r["类别"] == "A" for r in rows), "D": 1, "E": sum(r["类别"] == "E" for r in rows),
+                      "archives": 1, "unpacked": 0, "legacy_matched": 0, "warnings": []}))
+elif cmd == "check":
+    bad = os.environ.get("FAKE_CHECK") == "fail"
+    print(json.dumps({"verified": not bad, "problems": ["A 类文件不见了：x.pdf"] if bad else []}, ensure_ascii=False))
+else:
+    print("{}")
+'''
+
+    FAKE_AGENT = r'''
+import json, os, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+base = Path(os.environ["BATCH_KB_PROJECT_BASE"])
+with open(os.environ["FAKE_CALLS"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"cmd": "agent", "label": os.environ["BATCH_KB_LABEL"], "brief": "brief --record" in prompt,
+                         "plan": "kb_next.py plan" in prompt, "package": os.environ["BATCH_KB_PACKAGE"]}, ensure_ascii=False) + "\n")
+build = base / "run" / "04_知识库构建"
+build.mkdir(parents=True, exist_ok=True)
+(build / "stage1-plan.json").write_text(json.dumps({"summary": {"mineru_pages": 3}}), encoding="utf-8")
+(base / "阶段1确认卡.md").write_text("# 确认卡\n", encoding="utf-8")
+Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done", "stage": "stage1_plan", "summary": "初筛复核与阶段1完成", "human_action": ""}, ensure_ascii=False), encoding="utf-8")
+'''
+
+    def _record_workspace(self, root: Path, rows: list[list[str]]) -> tuple[Path, Path, Path]:
+        skills = root / "skills"
+        scripts = skills / "compile-enterprise-knowledge" / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "screen_sources.py").write_text(self.FAKE_SCREEN, encoding="utf-8")
+        (scripts / "kb_next.py").write_text('import json\nprint(json.dumps({"stage": "stage1_plan", "gate": "human_approval"}))\n', encoding="utf-8")
+        agent = root / "agent.py"
+        agent.write_text(self.FAKE_AGENT, encoding="utf-8")
+        runs = root / "SEO-Runs"
+        runs.mkdir()
+        work = root / "work"
+        profile_path = root / "storage-profile.json"
+        storage_utils.save_storage_profile(profile_path, storage_utils.StorageProfile(
+            shared_vault_root=str(root / "知识库" / "组"), project_archive_root=str(runs)))
+        c1 = write_csv(root / "p.csv", rows)
+        self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1), "--skills-dir", str(skills),
+                                        "--storage-profile", str(profile_path)]), 0)
+        cfg = json.loads((work / batch_kb.CONFIG_NAME).read_text(encoding="utf-8"))
+        cfg.update(agent_type="generic_json", agent_cmd=[sys.executable, str(agent)])
+        (work / batch_kb.CONFIG_NAME).write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        calls = root / "calls.jsonl"
+        os.environ["FAKE_CALLS"] = str(calls)
+        self.addCleanup(os.environ.pop, "FAKE_CALLS", None)
+        return work, runs, calls
+
+    @staticmethod
+    def _calls(calls: Path) -> list[dict]:
+        return [json.loads(x) for x in calls.read_text(encoding="utf-8").splitlines()] if calls.is_file() else []
+
+    @staticmethod
+    def _snapshot(folder: Path) -> list[tuple[str, int, int, str]]:
+        return [(f.relative_to(folder).as_posix(), f.stat().st_size, f.stat().st_mtime_ns, sha(f))
+                for f in sorted(folder.rglob("*")) if f.is_file()]
+
+    def test_prep_dry_run_shows_scan_and_one_agent_round(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "原始资料" / "甲公司"
+            raw.mkdir(parents=True)
+            (raw / "画册.pdf").write_text("pdf", encoding="utf-8")
+            work, runs, _ = self._record_workspace(root, [["P-001", "甲公司", "", "张三", str(raw), "极速版"]])
+            old_pkg = runs / "甲公司" / "02_初筛包-20261202补充"
+            (old_pkg / "审计记录").mkdir(parents=True)
+            (old_pkg / "审计记录" / "package-manifest.json").write_text("{}", encoding="utf-8")
+            (runs / "甲公司" / "02_初筛包-无清单").mkdir()
+            labels: list[str] = []
+
+            def fake_agent(cfg, pid, row, label, prompt):
+                labels.append(label)
+                self.assertIn("brief --record", prompt)
+                self.assertIn("kb_next.py plan", prompt)
+                return {"status": "dry_run", "stage": "", "summary": "", "human_action": ""}
+
+            out = io.StringIO()
+            with mock.patch.object(batch_kb, "run_agent", side_effect=fake_agent), contextlib.redirect_stdout(out):
+                self.assertEqual(batch_kb.main(["prep", "--work-root", str(work), "--dry-run"]), 0)
+            self.assertEqual(labels, ["screen_plan"])
+            text = out.getvalue()
+            self.assertIn("[scan]", text)
+            self.assertIn(str(runs / "甲公司" / "02_初筛记录"), text)
+            self.assertIn(f"--legacy-package {subprocess.list2cmdline([str(old_pkg)])}", text)
+            self.assertNotIn("02_初筛包-无清单", text)
+            self.assertFalse((runs / "甲公司" / "02_初筛记录").exists())
+            self.assertEqual(batch_kb.load_tasks(work)["P-001"]["项目文件夹"], "甲公司")
+
+    def test_prep_screens_in_place_then_runs_one_agent_round(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1, raw2 = root / "原始资料" / "甲公司", root / "原始资料" / "乙公司"
+            for raw in (raw1, raw2):
+                (raw / "画册").mkdir(parents=True)
+                (raw / "画册" / "产品.pdf").write_text("pdf", encoding="utf-8")
+                (raw / "~$临时.docx").write_text("tmp", encoding="utf-8")
+            work, runs, calls = self._record_workspace(root, [
+                ["P-001", "甲公司", "", "张三", str(raw1), "极速版"],
+                ["P-002", "乙公司", "", "张三", str(raw2), "极速版"],
+            ])
+            before = {r: self._snapshot(r) for r in (raw1, raw2)}
+
+            self.assertEqual(batch_kb.main(["screen", "--work-root", str(work), "--projects", "P-001"]), 0)
+            self.assertEqual(batch_kb.load_tasks(work)["P-001"]["状态"], "初筛完成")
+            self.assertFalse(any(c["cmd"] == "agent" for c in self._calls(calls)))
+
+            self.assertEqual(batch_kb.main(["prep", "--work-root", str(work)]), 0)
+            tasks = batch_kb.load_tasks(work)
+            self.assertEqual(tasks["P-001"]["状态"], "待审阶段1")
+            self.assertEqual(tasks["P-002"]["状态"], "待审阶段1")
+            calls_now = self._calls(calls)
+            scans = [c for c in calls_now if c["cmd"] == "scan"]
+            agents = [c for c in calls_now if c["cmd"] == "agent"]
+            self.assertEqual(len(scans), 2)  # P-001 was already screened by `screen`
+            self.assertEqual(sorted(a["label"] for a in agents), ["screen_plan", "screen_plan"])
+            self.assertTrue(all(a["brief"] and a["plan"] for a in agents))
+            rec1 = runs / "甲公司" / "02_初筛记录"
+            self.assertIn(str(rec1), {a["package"] for a in agents})
+            self.assertTrue((rec1 / "初筛清单.csv").is_file())
+            cfg = batch_kb.load_config(work)
+            batch_kb.attach_records(cfg, tasks)
+            p = batch_kb.proj_paths(cfg, "P-001")
+            self.assertTrue(p["record"])
+            self.assertEqual(p["package"], rec1)
+            self.assertIn("record_sha256", json.loads(p["verify_cache"].read_text(encoding="utf-8")))
+            self.assertFalse((p["base"] / "02_初筛包").exists())
+            self.assertEqual({r: self._snapshot(r) for r in (raw1, raw2)}, before)
+            # Batch records go to SEO-Runs\_批量建库记录.
+            self.assertTrue(any((runs / "_批量建库记录").iterdir()))
+
+            # Rerun: verified record is cached, the card exists, so neither scan nor agent runs again.
+            self.assertEqual(batch_kb.main(["prep", "--work-root", str(work)]), 0)
+            self.assertEqual(self._calls(calls), calls_now)
+
+            # New raw material means a rescan and a fresh stage-1 round.
+            (raw2 / "20261209补充").mkdir()
+            (raw2 / "20261209补充" / "新资料.pdf").write_text("new", encoding="utf-8")
+            self.assertEqual(batch_kb.main(["prep", "--work-root", str(work), "--projects", "P-002"]), 0)
+            later = self._calls(calls)
+            self.assertEqual(len([c for c in later if c["cmd"] == "scan"]), 3)
+            self.assertEqual(len([c for c in later if c["cmd"] == "agent"]), 3)
+
+    def test_prep_record_check_failure_and_unsure_folder_need_a_person(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1, raw2 = root / "原始资料" / "甲公司", root / "原始资料" / "伟创"
+            for raw in (raw1, raw2):
+                raw.mkdir(parents=True)
+                (raw / "a.pdf").write_text("a", encoding="utf-8")
+            work, runs, calls = self._record_workspace(root, [
+                ["P-001", "甲公司", "", "张三", str(raw1), "极速版"],
+            ])
+            for name in ("伟创知识库", "伟创SEO"):
+                (runs / name).mkdir()
+            c2 = write_csv(root / "p2.csv", [["P-002", "伟创", "", "张三", str(raw2), "极速版"]])
+            batch_kb.main(["init", "--work-root", str(work), "--csv", str(c2)])
+            os.environ["FAKE_CHECK"] = "fail"
+            self.addCleanup(os.environ.pop, "FAKE_CHECK", None)
+            self.assertEqual(batch_kb.main(["prep", "--work-root", str(work), "--batch", "all"]), 0)
+            tasks = batch_kb.load_tasks(work)
+            self.assertEqual(tasks["P-001"]["状态"], "需人处理")
+            self.assertIn("A 类文件不见了", tasks["P-001"]["需人处理"])
+            self.assertEqual(tasks["P-002"]["状态"], "需人处理")
+            self.assertEqual(tasks["P-002"]["问题类别"], "项目文件夹")
+            self.assertIn("伟创SEO", tasks["P-002"]["需人处理"])
+            self.assertFalse(any(c["argv"][c["argv"].index("--project-id") + 1] == "P-002"
+                                 for c in self._calls(calls) if c["cmd"] == "scan"))
+
+    def test_local_old_package_keeps_old_flow_even_with_new_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "原始资料" / "甲公司"
+            raw.mkdir(parents=True)
+            work, runs, _ = self._record_workspace(root, [["P-001", "甲公司", "", "张三", str(raw), "极速版"]])
+            cfg = batch_kb.load_config(work)
+            batch_kb.attach_records(cfg, batch_kb.load_tasks(work))
+            self.assertEqual(batch_kb.proj_paths(cfg, "P-001")["package"], runs / "甲公司" / "02_初筛记录")
+            manifest = work / "projects" / "P-001" / "02_初筛包" / "审计记录" / "package-manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text("{}", encoding="utf-8")
+            p = batch_kb.proj_paths(cfg, "P-001")
+            self.assertFalse(p["record"])
+            self.assertEqual(p["package"], work / "projects" / "P-001" / "02_初筛包")
+            self.assertFalse(batch_kb.proj_paths({"work_root": str(work)}, "P-001")["record"])
+
 
 if __name__ == "__main__":
     unittest.main()

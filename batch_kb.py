@@ -409,15 +409,49 @@ def _save_project_state(p: dict[str, Path], data: dict[str, Any]) -> None:
     p["state"].write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def proj_paths(cfg: dict[str, Any], pid: str) -> dict[str, Path]:
+def _folder_ok(name: str) -> bool:
+    return bool(name) and name not in (FOLDER_UNSURE, ".", "..") and not re.search(r'[<>:"|?*\\/\x00-\x1f]', name)
+
+
+def attach_records(cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> None:
+    """Remember each project's on-share 02_初筛记录 when the profile opts into the in-place layout."""
+    prof_path = cfg.get("storage_profile")
+    profile = load_storage_profile(Path(prof_path)) if prof_path else None
+    root = profile.project_archive_root if profile else ""
+    cfg["_runs_root"] = root
+    cfg["_records"] = {
+        pid: str(Path(root) / row["项目文件夹"] / RECORD_DIR)
+        for pid, row in tasks.items() if root and _folder_ok(row.get("项目文件夹", ""))
+    }
+
+
+def legacy_packages(cfg: dict[str, Any], pid: str, row: dict[str, str]) -> list[Path]:
+    """Old 02_初筛包* folders beside the record, so scan can keep their item IDs."""
+    root = cfg.get("_runs_root") or ""
+    if not root or not _folder_ok(row.get("项目文件夹", "")):
+        return []
+    folder = Path(root) / row["项目文件夹"]
+    try:
+        return sorted(d for d in folder.iterdir() if d.is_dir() and d.name.startswith("02_初筛包")
+                      and (d / "审计记录" / "package-manifest.json").is_file())
+    except OSError:
+        return []
+
+
+def proj_paths(cfg: dict[str, Any], pid: str) -> dict[str, Any]:
     base = Path(cfg["work_root"]) / "projects" / check_pid(pid)
     # Backward compatibility with older layout directly under work_root/<PID>
     legacy_base = Path(cfg["work_root"]) / pid
     if legacy_base.is_dir() and not base.exists():
         base = legacy_base
+    legacy_pkg = base / "02_初筛包"
+    record = (cfg.get("_records") or {}).get(pid)
+    # A project already screened into a local old-style package keeps using it.
+    use_record = bool(record) and not (legacy_pkg / "审计记录" / "package-manifest.json").is_file()
     return {
         "base": base,
-        "package": base / "02_初筛包",
+        "package": Path(record) if use_record else legacy_pkg,
+        "record": use_record,
         "working": base / "_working",
         "run": base / "run",
         "logs": base / "logs",
@@ -456,34 +490,48 @@ def run_json(cmd: list[str], timeout: int = 600) -> tuple[dict[str, Any] | None,
         return None, (proc.stderr or proc.stdout)[-400:].strip()
 
 
+def record_digest(record: Path) -> str:
+    return hashlib.sha256("".join(sha256_file(record / n) for n in (SCREEN_CSV, SCREEN_SETTINGS)).encode()).hexdigest()
+
+
 def package_ok(cfg: dict[str, Any], pid: str, *, use_cache: bool = True, raw_dir: Path | None = None) -> bool:
+    """Old package: verify_package.py; in-place record: screen_sources.py check. Both cached per raw fingerprint."""
     p = proj_paths(cfg, pid)
-    manifest = p["package"] / "审计记录" / "package-manifest.json"
-    if not manifest.is_file():
+    if p["record"]:
+        key, inputs = "record_sha256", [p["package"] / SCREEN_CSV, p["package"] / SCREEN_SETTINGS]
+    else:
+        key, inputs = "manifest_sha256", [p["package"] / "审计记录" / "package-manifest.json"]
+    if not all(f.is_file() for f in inputs):
         return False
     cur_fp = raw_dir_fingerprint(raw_dir) if (raw_dir and raw_dir.is_dir()) else ""
     state = _load_project_state(p)
     if cur_fp and state.get("screened_raw_fingerprint") and state.get("screened_raw_fingerprint") != cur_fp:
         return False
-    manifest_hash = sha256_file(manifest)
+    manifest_hash = record_digest(p["package"]) if p["record"] else sha256_file(inputs[0])
     if use_cache and p["verify_cache"].is_file():
         try:
             cached = json.loads(p["verify_cache"].read_text(encoding="utf-8"))
             fp_ok = (not cur_fp) or (not cached.get("raw_fingerprint")) or (cached.get("raw_fingerprint") == cur_fp)
-            if fp_ok and cached.get("manifest_sha256") == manifest_hash and cached.get("verified") is True:
+            if fp_ok and cached.get(key) == manifest_hash and cached.get("verified") is True:
                 return True
         except (OSError, json.JSONDecodeError):
             pass
 
-    cmd = [sys.executable, str(skill_script(cfg, "prepare-seo-knowledge-materials", "verify_package.py")), str(p["package"])]
-    for flag, name in (("--extract-status", "extract-status.json"), ("--mail-candidates", "mail-candidates.jsonl")):
-        found = sorted(p["working"].rglob(name)) if p["working"].is_dir() else []
-        if found:
-            cmd += [flag, str(found[-1])]
+    if p["record"]:
+        cmd = [sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "screen_sources.py")),
+               "check", "--record", str(p["package"])]
+    else:
+        cmd = [sys.executable, str(skill_script(cfg, "prepare-seo-knowledge-materials", "verify_package.py")), str(p["package"])]
+        for flag, name in (("--extract-status", "extract-status.json"), ("--mail-candidates", "mail-candidates.jsonl")):
+            found = sorted(p["working"].rglob(name)) if p["working"].is_dir() else []
+            if found:
+                cmd += [flag, str(found[-1])]
     data, _ = run_json(cmd)
     ok = bool(data and data.get("verified"))
     p["verify_cache"].parent.mkdir(parents=True, exist_ok=True)
-    cache_obj: dict[str, Any] = {"manifest_sha256": manifest_hash, "verified": ok, "checked_at": now()}
+    cache_obj: dict[str, Any] = {key: manifest_hash, "verified": ok, "checked_at": now()}
+    if p["record"] and data and data.get("problems"):
+        cache_obj["problems"] = list(data["problems"])[:20]
     if cur_fp:
         cache_obj["raw_fingerprint"] = cur_fp
     p["verify_cache"].write_text(
@@ -583,6 +631,7 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
             "--add-dir", raw_dir,
             "--add-dir", skills_dir,
             "--add-dir", staged_root,
+        ] + (["--add-dir", str(p["package"])] if p["record"] else []) + [
             "--output-schema", str(schema),
             "-o", str(result_file),
             "-",
@@ -601,6 +650,7 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
         BATCH_KB_PROJECT_ID=pid,
         BATCH_KB_COMPANY=row.get("公司名", ""),
         BATCH_KB_PROJECT_BASE=str(p["base"]),
+        BATCH_KB_PACKAGE=str(p["package"]),
         BATCH_KB_RAW_DIR=raw_dir,
         BATCH_KB_SKILLS_DIR=skills_dir,
         BATCH_KB_VAULT_ROOT=staged_root,
@@ -665,8 +715,8 @@ def basics(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) -> str:
         f"- 公司名：{row['公司名']}\n"
         f"- 官网：{row['官网'] or '无'}\n"
         f"- 内容运营负责人：{row['负责人']}\n"
-        f"- 初筛包：{p['package']}\n"
-        f"- Obsidian 知识库统一根目录：{cfg['staged_vault_root']}\n"
+        + (f"- 初筛记录目录（原始资料只读，原件留在原处）：{p['package']}\n" if p.get("record") else f"- 初筛包：{p['package']}\n")
+        + f"- Obsidian 知识库统一根目录：{cfg['staged_vault_root']}\n"
         f"- 运行目录（固定用这个，不要另建临时目录）：{p['run']}\n"
         f"- 配置文件：{p['run'] / 'kb-config.json'}"
     )
@@ -740,7 +790,7 @@ def plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) ->
     )
     has_site = bool(_normalize_website_url(row.get("官网", "")))
     website_step = (
-        f"4. 任务清单未填官网：请先在初筛包文件（文档/画册/PPT 页脚、名片、报价单网址和企业邮箱域名）里找官网，找不到或需核实时再联网搜索公司名并对照资料里的产品/电话/地址核实；"
+        f"4. 任务清单未填官网：请先在{'初筛清单登记的原始资料' if p.get('record') else '初筛包文件'}（文档/画册/PPT 页脚、名片、报价单网址和企业邮箱域名）里找官网，找不到或需核实时再联网搜索公司名并对照资料里的产品/电话/地址核实；"
         f"把结果写到 {p['run'] / BUILD_DIR / WEBSITE_CANDIDATE}（JSON：candidate_url, source 为 package_file/web_search/none, evidence, verified_in_materials）；\n"
         if not has_site else ""
     )
@@ -755,6 +805,25 @@ def plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) ->
         f"{website_step}"
         f"{stop_step_no}. 不要运行正式的 apply-plan，不要提取正文，不要上传云端，不要建库发布。\n"
         "完成后 status 回 done，summary 写页数与建议。\n" + UNATTENDED
+    )
+
+
+def screen_plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Any]) -> str:
+    """One Agent round for the in-place record: confirm the script's screening by file name, then stage 1."""
+    script = skill_script(cfg, "compile-enterprise-knowledge", "screen_sources.py")
+    rec = p["package"]
+    decisions = p["working"] / "screen-decisions.jsonl"
+    return (
+        f"用 compile-enterprise-knowledge 的轻量初筛复核 {row['原始资料']} 的初筛结果，然后接着做阶段 1 预检。\n"
+        f"脚本已经跑完 scan，初筛记录目录：{rec}。原始资料只读：不要在原始资料目录里新建、修改、移动、删除或解压任何文件。\n"
+        "初筛规则：客户授权资料默认纳入（A）；只按文件名和文件夹判断，不读全文；系统/程序/订单报价等脚本已判好的不用重判，除非明显判错。\n"
+        f"1. 运行 python \"{script}\" brief --record \"{rec}\" 看精简视图；\n"
+        f"2. 只有确实拿不准的文件，才运行 python \"{script}\" sniff --record \"{rec}\" --id <编号> 看首页摘要；\n"
+        f"3. 需要改判的条目逐行写进 {decisions}（每行 JSON：item_id, decision 为 A/D/E, reason_code, reason_note，"
+        "可选 resource_type, needs_ocr, ask_client），然后运行 "
+        f"python \"{script}\" apply --record \"{rec}\" --decisions \"{decisions}\"；没有要改的就跳过；\n"
+        f"4. 运行 python \"{script}\" check --record \"{rec}\"，必须输出 \"verified\": true；再运行 summary --record \"{rec}\" 刷新初筛说明.md。\n\n"
+        "初筛确认后，继续：\n" + plan_prompt(cfg, row, p)
     )
 
 
@@ -1054,6 +1123,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     check(bool(shutil.which(agent) or Path(agent).is_file()), f"找到 Agent CLI：{agent}", f"找不到 {agent}")
     for skill in ("prepare-seo-knowledge-materials", "compile-enterprise-knowledge"):
         check((Path(cfg["skills_dir"]) / skill / "SKILL.md").is_file(), f"Skill {skill}", f"{cfg['skills_dir']} 下缺少 {skill}")
+    profile = load_storage_profile(Path(cfg["storage_profile"]))
+    if profile.project_archive_root:
+        check(skill_script(cfg, "compile-enterprise-knowledge", "screen_sources.py").is_file(),
+              "compile-enterprise-knowledge 支持轻量初筛（screen_sources.py）",
+              "compile-enterprise-knowledge 版本太旧，缺少 scripts/screen_sources.py，请先更新")
+        check(Path(profile.project_archive_root).is_dir(), f"项目档案目录可访问：{profile.project_archive_root}",
+              f"访问不到项目档案目录：{profile.project_archive_root}")
     disk = check_disk_space(work)
     check(not disk["low_space"], f"本机可用空间 {disk['free_gb']} GB（充足）", f"本机可用空间仅 {disk['free_gb']} GB（建议预留 20 GB 以上）")
     check(bool(os.environ.get("MINERU_API_TOKEN")), "MINERU_API_TOKEN 已配置", "未配置 MINERU_API_TOKEN")
@@ -1214,6 +1290,37 @@ def _collect_stage1_summary(
     return rows_for_html
 
 
+def _record_problems(p: dict[str, Any]) -> str:
+    try:
+        problems = json.loads(p["verify_cache"].read_text(encoding="utf-8")).get("problems") or []
+    except (OSError, json.JSONDecodeError):
+        problems = []
+    return "；".join(str(x) for x in problems[:5])
+
+
+def run_screen_scan(cfg: dict[str, Any], pid: str, row: dict[str, str], p: dict[str, Any]) -> tuple[bool, str]:
+    """Rule screening straight from the raw folder into the on-share record (screen_sources.py scan)."""
+    cmd = [
+        sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "screen_sources.py")), "scan",
+        "--source", row["原始资料"], "--record", str(p["package"]),
+        "--project-id", pid, "--company", row.get("公司名") or pid,
+    ]
+    for old in legacy_packages(cfg, pid, row):
+        cmd += ["--legacy-package", str(old)]
+    if DRY_RUN:
+        log(f"{pid} [scan] 演示模式，不运行。命令：{subprocess.list2cmdline(cmd)}")
+        return True, ""
+    log(f"{pid} [scan] 轻量初筛：{row['原始资料']} -> {p['package']}")
+    data, err = run_json(cmd, timeout=int(cfg.get("round_timeout_minutes", 180)) * 60)
+    if not data:
+        return False, err or "screen_sources.py scan 没有输出结果"
+    p["working"].mkdir(parents=True, exist_ok=True)
+    (p["working"] / "screen-scan.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    note = f"初筛：A {data.get('A', 0)} / D {data.get('D', 0)} / E {data.get('E', 0)}，沿用旧编号 {data.get('legacy_matched', 0)}"
+    log(f"{pid} [scan] {note}")
+    return True, note
+
+
 def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, submitter: str, do_plan: bool) -> None:
     work = Path(cfg["work_root"])
     if stop_requested(cfg):
@@ -1224,24 +1331,49 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
         return
 
     raw_dir = Path(row["原始资料"])
+    if cfg.get("_runs_root") and not p["record"] and not (p["package"] / "审计记录" / "package-manifest.json").is_file():
+        folder = row.get("项目文件夹", "")
+        hint = (row["需人处理"] if folder == FOLDER_UNSURE and row.get("需人处理") else
+                f"tasks.csv「项目文件夹」列{'是空的' if not folder else f'「{folder}」不能当文件夹名'}，"
+                f"请填写项目档案目录 {cfg['_runs_root']} 下的项目文件夹名后重跑")
+        update_task(work, tasks, pid, 状态="需人处理", 问题类别="项目文件夹", 最近说明="项目文件夹未确定", 需人处理=hint)
+        return
+    rescreened = False
     if not package_ok(cfg, pid, raw_dir=raw_dir):
         update_task(work, tasks, pid, 状态="初筛中")
-        res = run_agent(cfg, pid, row, "screen", screen_prompt(row, p, submitter))
-        if DRY_RUN:
-            return
-        if not package_ok(cfg, pid, use_cache=False, raw_dir=raw_dir):
-            gate = classify_gate({"gate": "none"}, res)
-            st = "需人处理" if res["status"] == "need_human" else "失败"
-            update_task(work, tasks, pid, 状态=st, 问题类别=gate, 最近说明=res["summary"], 需人处理=res["human_action"])
-            return
-        update_task(work, tasks, pid, 状态="初筛完成", 问题类别="", 需人处理="", 最近说明=res["summary"])
+        if p["record"]:
+            ok, note = run_screen_scan(cfg, pid, row, p)
+            if DRY_RUN and not do_plan:
+                return
+            if not ok:
+                update_task(work, tasks, pid, 状态="需人处理", 问题类别="初筛", 最近说明="轻量初筛脚本没有完成", 需人处理=note)
+                return
+            if not do_plan:
+                if package_ok(cfg, pid, use_cache=False, raw_dir=raw_dir):
+                    update_task(work, tasks, pid, 状态="初筛完成", 问题类别="", 需人处理="", 最近说明=note)
+                else:
+                    update_task(work, tasks, pid, 状态="需人处理", 问题类别="初筛", 最近说明=note,
+                                需人处理=f"初筛记录没通过 check：{_record_problems(p) or '见 初筛说明.md'}")
+                return
+            rescreened = True
+        else:
+            res = run_agent(cfg, pid, row, "screen", screen_prompt(row, p, submitter))
+            if DRY_RUN:
+                return
+            if not package_ok(cfg, pid, use_cache=False, raw_dir=raw_dir):
+                gate = classify_gate({"gate": "none"}, res)
+                st = "需人处理" if res["status"] == "need_human" else "失败"
+                update_task(work, tasks, pid, 状态=st, 问题类别=gate, 最近说明=res["summary"], 需人处理=res["human_action"])
+                return
+            update_task(work, tasks, pid, 状态="初筛完成", 问题类别="", 需人处理="", 最近说明=res["summary"])
 
     if not do_plan:
         return
     st = kb_stage(cfg, pid)
     if st["stage"] not in ("not_started", "stage1_plan"):
         return
-    if p["card"].is_file() and (p["run"] / BUILD_DIR / "stage1-plan.json").is_file():
+    # New raw files were just screened, so an earlier stage-1 card is out of date.
+    if not rescreened and p["card"].is_file() and (p["run"] / BUILD_DIR / "stage1-plan.json").is_file():
         update_task(work, tasks, pid, 状态="待审阶段1", 阶段=STAGE_CN.get(st["stage"], st["stage"]))
         return
     if not row.get("负责人"):
@@ -1252,10 +1384,17 @@ def _prep_one(cfg: dict[str, Any], tasks: dict[str, dict[str, str]], pid: str, s
             update_task(work, tasks, pid, 状态="需人处理", 问题类别="授权", 需人处理="任务清单缺少负责人，无法进入阶段 1")
             return
 
-    res = run_agent(cfg, pid, row, "plan", plan_prompt(cfg, row, p))
+    if p["record"]:
+        res = run_agent(cfg, pid, row, "screen_plan", screen_plan_prompt(cfg, row, p))
+    else:
+        res = run_agent(cfg, pid, row, "plan", plan_prompt(cfg, row, p))
     if DRY_RUN:
         return
     ready = p["card"].is_file() and (p["run"] / BUILD_DIR / "stage1-plan.json").is_file()
+    if ready and p["record"] and not package_ok(cfg, pid, use_cache=False, raw_dir=raw_dir):
+        ready = False
+        res = dict(res, status="need_human",
+                   human_action=res.get("human_action") or f"初筛记录没通过 check：{_record_problems(p) or '见 初筛说明.md'}")
     cur_stage = kb_stage(cfg, pid)["stage"]
     if ready:
         update_task(work, tasks, pid, 状态="待审阶段1", 阶段=STAGE_CN.get(cur_stage, cur_stage),
@@ -1387,6 +1526,8 @@ def cmd_prep(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dic
     pids = selected_pids(tasks, args.only, batch_arg)
     submitter = getattr(args, "submitted_by", "") or "optimizer"
     workers = args.workers or int(cfg.get("workers", 1))
+    assign_project_folders(Path(cfg["work_root"]), tasks, load_storage_profile(Path(cfg["storage_profile"])), pids)
+    attach_records(cfg, tasks)
     run_pool(pids, lambda pid: _prep_one(cfg, tasks, pid, submitter, do_plan), workers)
     if do_plan and not DRY_RUN:
         _collect_stage1_summary(cfg, tasks, pids, batch_id=batch_arg)
@@ -2207,7 +2348,7 @@ def main(argv: list[str] | None = None) -> int:
         ("doctor", "检查本机环境与空间"),
         ("estimate", "开跑前单表预估"),
         ("prep", "一键串联：初筛 + 校验 + 阶段1预检与勾选页"),
-        ("screen", "仅跑批量初筛"),
+        ("screen", "仅跑批量初筛（新布局只跑脚本规则初筛，不调 AI）"),
         ("plan", "仅跑阶段1预检"),
         ("build", "批量建库到本地待发布库"),
         ("report", "生成批量建库报告与发布选择表"),
@@ -2246,6 +2387,7 @@ def main(argv: list[str] | None = None) -> int:
     work = Path(args.work_root).resolve()
     cfg = load_config(work)
     tasks = load_tasks(work)
+    attach_records(cfg, tasks)
     batch_arg = (getattr(args, "batch", "") or "").strip()
     args.batch_id = "" if batch_arg.lower() == "all" else (batch_arg or str(cfg.get("current_batch") or ""))
     if batch_arg and args.batch_id and not any(r.get("批次") == args.batch_id for r in tasks.values()):
