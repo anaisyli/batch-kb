@@ -267,6 +267,8 @@ def build_batch_confirm_html(
   .d-top {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }}
   .d-title {{ font-weight: 600; font-size: 13px; }}
   .d-note {{ font-size: 12px; color: var(--muted); margin-top: 3px; }}
+  .copy-btn {{ padding: 2px 7px; font-size: 11px; font-weight: 500; border-radius: 5px; background: #e5e7eb; color: var(--text); margin: 0 6px 0 4px; }}
+  .copy-btn:hover {{ background: #d1d5db; }}
   .site-box {{ border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 10px; background: #f8fafc; font-size: 13px; }}
   .site-head {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }}
   .site-tag {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
@@ -369,6 +371,37 @@ function esc(s) {{
 }}
 
 const METHOD_CN = {{ mineru: 'MinerU 免费', reducto: 'Reducto 付费', ai: 'AI 自处理', local: '本地直读' }};
+const DOWNLOAD_EXT_RE = /\.(docx?|xlsx?|pptx?|csv|zip|rar|7z|dwg|dxf)$/i;
+
+function isDownloadFile(nameOrPath) {{
+  return DOWNLOAD_EXT_RE.test(String(nameOrPath || ''));
+}}
+
+function copyPath(btn) {{
+  const text = btn.dataset.path || '';
+  if (!text) return;
+  const done = () => {{
+    const old = btn.textContent;
+    btn.textContent = '已复制';
+    setTimeout(() => {{ btn.textContent = old; }}, 1500);
+  }};
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  }} else {{
+    fallbackCopy(text, done);
+  }}
+}}
+
+function fallbackCopy(text, done) {{
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {{ document.execCommand('copy'); done(); }} catch (_e) {{}}
+  document.body.removeChild(ta);
+}}
 
 function renderProjects() {{
   const box = document.getElementById('projects');
@@ -385,14 +418,20 @@ function renderProjects() {{
           const mLabel = METHOD_CN[g.recommended_method] || '';
           const pageBadge = g.pages ? `（${{g.pages}} 页${{mLabel ? ' · ' + mLabel : ''}}）` : '';
           const singleItem = (g.items || []).length === 1 ? g.items[0] : null;
+          const singleLinkLabel = singleItem && isDownloadFile(singleItem.name || singleItem.file_path) ? '下载查看' : '打开原件';
+          const singleCopyBtn = singleItem && singleItem.file_path
+            ? `<button type="button" class="copy-btn" data-path="${{esc(singleItem.file_path)}}" onclick="copyPath(this)" title="复制路径后按 Win+R 粘贴回车可直接用本机软件打开">复制路径</button>`
+            : '';
           const singlePathHtml = singleItem && (singleItem.file_uri || singleItem.file_path)
-            ? `<div class="d-note">原件路径：${{singleItem.file_uri ? `<a href="${{esc(singleItem.file_uri)}}" target="_blank">打开原件</a> ` : ''}}<code>${{esc(singleItem.file_path || '')}}</code></div>`
+            ? `<div class="d-note">原件路径：${{singleItem.file_uri ? `<a href="${{esc(singleItem.file_uri)}}" target="_blank">${{singleLinkLabel}}</a>` : ''}}${{singleCopyBtn}}<code>${{esc(singleItem.file_path || '')}}</code></div>`
             : '';
           const filesPreview = (g.items || []).slice(0, 30).map(it => {{
             const label = esc((it.folder ? it.folder + '/' : '') + it.name);
-            const link = it.file_uri ? `<a href="${{esc(it.file_uri)}}" target="_blank">${{label}}</a>` : label;
+            const act = isDownloadFile(it.name || it.file_path) ? '下载查看' : '打开原件';
+            const link = it.file_uri ? `<a href="${{esc(it.file_uri)}}" target="_blank" title="${{act}}">${{label}}</a>` : label;
+            const cbtn = it.file_path ? `<button type="button" class="copy-btn" data-path="${{esc(it.file_path)}}" onclick="copyPath(this)">复制路径</button>` : '';
             const pathSpan = it.file_path ? ` <span style="color:#6b7280;font-size:11px;">(${{esc(it.file_path)}})</span>` : '';
-            return `<li>${{link}}${{pathSpan}}</li>`;
+            return `<li>${{link}}${{cbtn}}${{pathSpan}}</li>`;
           }}).join('');
           const more = g.items.length > 30 ? `<li>…另有 ${{g.items.length - 30}} 份</li>` : '';
           return `
@@ -409,7 +448,7 @@ function renderProjects() {{
                   <label><input type="radio" name="d_${{p.project_id}}_${{g.group_id}}" value="ask_client" ${{chosen === 'ask_client' ? 'checked' : ''}} onchange="setD('${{p.project_id}}','${{g.group_id}}','ask_client')"> 留给客户确认</label>
                 </div>
               </div>
-              ${{g.items.length > 1 ? `<details><summary>展开查看组内 ${{g.items.length}} 个文件名（点击打开原件）</summary><ul>${{filesPreview}}${{more}}</ul></details>` : ''}}
+              ${{g.items.length > 1 ? `<details><summary>展开查看组内 ${{g.items.length}} 个文件名（点击预览/下载，或复制路径）</summary><ul>${{filesPreview}}${{more}}</ul></details>` : ''}}
             </div>
           `;
         }}).join('') + `</div>`;

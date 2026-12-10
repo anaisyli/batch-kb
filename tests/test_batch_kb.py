@@ -1823,7 +1823,10 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             )
             html = out_html.read_text(encoding="utf-8")
         self.assertIn("function projectPages(p, st)", html)
+        self.assertIn("function copyPath(btn)", html)
+        self.assertIn("下载查看", html)
         self.assertIn("打开原件", html)
+        self.assertIn("复制路径", html)
         self.assertIn("leadscloud_scan.pdf", html)
         self.assertIn("什么是拆卸接头.doc", html)
 
