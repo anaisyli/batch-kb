@@ -83,16 +83,28 @@ def _default_for_doc(item: dict[str, Any], suggested: dict[str, dict[str, str]] 
     iid = item["item_id"]
     if suggested and iid in suggested:
         dec = suggested[iid].get("decision") or "keep"
-        reason = suggested[iid].get("reason") or item.get("screening") or item.get("hint") or ""
+        reason = suggested[iid].get("reason") or item.get("ask_client_hint") or item.get("screening") or item.get("hint") or ""
         return dec, reason
+    if item.get("ask_client_hint"):
+        return "ask_client", item["ask_client_hint"]
     hint_text = f"{item.get('name', '')} {item.get('screening', '')} {item.get('hint', '')}"
     if item.get("recommended_method") == "asset":
         return "keep", "图纸/素材 PDF，捞回直接存入 90_素材"
-    if re.search(r"客户|标志|logo|第三方|授权|归属不清", hint_text, re.I):
+    if re.search(r"客户|标志|logo|第三方|授权|归属不清|转载|科普|未署名|来源不确定|external_article|unsigned_draft|unverified_source", hint_text, re.I):
         return "ask_client", item.get("screening") or "需客户确认归属或公开使用范围"
     if re.search(r"旧版|过期|临时|草稿|无关|丢弃|drop", hint_text, re.I):
         return "drop", item.get("screening") or "疑似旧版或无用文件，建议丢弃"
     return "keep", item.get("screening") or "建议捞回并随本批一起建库"
+
+
+def _item_ref(x: dict[str, Any], folder_override: str | None = None) -> dict[str, str]:
+    return {
+        "item_id": x["item_id"],
+        "name": x["name"],
+        "folder": folder_override if folder_override is not None else x.get("folder", ""),
+        "file_path": x.get("file_path") or "",
+        "file_uri": x.get("file_uri") or "",
+    }
 
 
 def group_d_items(
@@ -145,7 +157,7 @@ def group_d_items(
             "recommended_method": "-",
             "default_decision": "drop",
             "default_reason": "系统或 Office 临时文件，建议直接丢弃",
-            "items": [{"item_id": x["item_id"], "name": x["name"], "folder": x.get("folder", "")} for x in sys_items],
+            "items": [_item_ref(x) for x in sys_items],
         })
 
     if archive_items:
@@ -158,7 +170,7 @@ def group_d_items(
             "recommended_method": "-",
             "default_decision": "drop",
             "default_reason": "压缩包未自动展开；不需要解压补筛则丢弃",
-            "items": [{"item_id": x["item_id"], "name": x["name"], "folder": x.get("folder", "")} for x in archive_items],
+            "items": [_item_ref(x) for x in archive_items],
         })
 
     for folder, items in sorted(media_by_folder.items()):
@@ -178,7 +190,7 @@ def group_d_items(
                 "recommended_method": "素材直存",
                 "default_decision": def_dec,
                 "default_reason": def_reason,
-                "items": [{"item_id": x["item_id"], "name": x["name"], "folder": folder} for x in items],
+                "items": [_item_ref(x, folder) for x in items],
             })
         else:
             doc_items.extend(items)
@@ -194,7 +206,7 @@ def group_d_items(
             "recommended_method": item.get("recommended_method") or "local",
             "default_decision": dec,
             "default_reason": reason,
-            "items": [{"item_id": item["item_id"], "name": item["name"], "folder": item.get("folder", "")}],
+            "items": [_item_ref(item)],
         })
     return groups
 
@@ -309,19 +321,35 @@ function initState() {{
   }}
 }}
 
+function projectPages(p, st) {{
+  let mineru = p.mineru_pages || 0;
+  let reducto = p.reducto_pages || 0;
+  let ai = p.ai_pages || 0;
+  for (const g of (p.d_groups || [])) {{
+    if ((st.d_choices[g.group_id] || 'keep') !== 'keep') continue;
+    const pg = g.pages || 0;
+    if (!pg) continue;
+    const m = g.recommended_method || '';
+    if (m === 'mineru') mineru += pg;
+    else if (m === 'reducto') reducto += pg;
+    else if (m === 'ai') ai += pg;
+  }}
+  if (st.fallback_mineru) {{
+    return {{ mineru: mineru + reducto + ai, reducto: 0, ai: 0 }};
+  }}
+  return {{ mineru, reducto, ai }};
+}}
+
 function renderKpis() {{
   let mineru = 0, reducto = 0, aiPages = 0, dGroups = 0, active = 0;
   for (const p of PAYLOAD.projects) {{
     const st = state[p.project_id];
     if (st.mode === '跳过') continue;
     active++;
-    if (st.fallback_mineru) {{
-      mineru += (p.mineru_pages || 0) + (p.reducto_pages || 0) + (p.ai_pages || 0);
-    }} else {{
-      mineru += (p.mineru_pages || 0);
-      reducto += (p.reducto_pages || 0);
-      aiPages += (p.ai_pages || 0);
-    }}
+    const eff = projectPages(p, st);
+    mineru += eff.mineru;
+    reducto += eff.reducto;
+    aiPages += eff.ai;
     dGroups += (p.d_groups || []).length;
   }}
   const cap = PAYLOAD.caps.max_reducto_pages_per_batch || 500;
@@ -340,25 +368,40 @@ function esc(s) {{
   return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
 }}
 
+const METHOD_CN = {{ mineru: 'MinerU 免费', reducto: 'Reducto 付费', ai: 'AI 自处理', local: '本地直读' }};
+
 function renderProjects() {{
   const box = document.getElementById('projects');
   box.innerHTML = PAYLOAD.projects.map(p => {{
     const st = state[p.project_id];
     const groups = p.d_groups || [];
+    const eff = projectPages(p, st);
     const projCap = PAYLOAD.caps.max_reducto_pages_per_project || 200;
-    const overProj = !st.fallback_mineru && (p.reducto_pages || 0) > projCap;
+    const overProj = !st.fallback_mineru && eff.reducto > projCap;
     const dHtml = groups.length === 0
       ? '<div style="margin-top:10px;font-size:13px;color:#047857;">√ 无待定 D 类文件</div>'
       : `<div class="d-list">` + groups.map(g => {{
           const chosen = st.d_choices[g.group_id] || 'keep';
-          const filesPreview = (g.items || []).slice(0, 30).map(it => `<li>${{esc(it.folder ? it.folder + '/' : '')}}${{esc(it.name)}}</li>`).join('');
+          const mLabel = METHOD_CN[g.recommended_method] || '';
+          const pageBadge = g.pages ? `（${{g.pages}} 页${{mLabel ? ' · ' + mLabel : ''}}）` : '';
+          const singleItem = (g.items || []).length === 1 ? g.items[0] : null;
+          const singlePathHtml = singleItem && (singleItem.file_uri || singleItem.file_path)
+            ? `<div class="d-note">原件路径：${{singleItem.file_uri ? `<a href="${{esc(singleItem.file_uri)}}" target="_blank">打开原件</a> ` : ''}}<code>${{esc(singleItem.file_path || '')}}</code></div>`
+            : '';
+          const filesPreview = (g.items || []).slice(0, 30).map(it => {{
+            const label = esc((it.folder ? it.folder + '/' : '') + it.name);
+            const link = it.file_uri ? `<a href="${{esc(it.file_uri)}}" target="_blank">${{label}}</a>` : label;
+            const pathSpan = it.file_path ? ` <span style="color:#6b7280;font-size:11px;">(${{esc(it.file_path)}})</span>` : '';
+            return `<li>${{link}}${{pathSpan}}</li>`;
+          }}).join('');
           const more = g.items.length > 30 ? `<li>…另有 ${{g.items.length - 30}} 份</li>` : '';
           return `
             <div class="d-row">
               <div class="d-top">
                 <div>
-                  <div class="d-title">${{esc(g.title)}} ${{g.pages ? `（${{g.pages}} 页）` : ''}}</div>
+                  <div class="d-title">${{esc(g.title)}} ${{pageBadge}}</div>
                   <div class="d-note">所在目录：${{esc(g.folder)}} ｜ 建议：${{esc(g.default_reason)}}</div>
+                  ${{singlePathHtml}}
                 </div>
                 <div class="radios">
                   <label><input type="radio" name="d_${{p.project_id}}_${{g.group_id}}" value="keep" ${{chosen === 'keep' ? 'checked' : ''}} onchange="setD('${{p.project_id}}','${{g.group_id}}','keep')"> 一起捞回入库</label>
@@ -366,14 +409,14 @@ function renderProjects() {{
                   <label><input type="radio" name="d_${{p.project_id}}_${{g.group_id}}" value="ask_client" ${{chosen === 'ask_client' ? 'checked' : ''}} onchange="setD('${{p.project_id}}','${{g.group_id}}','ask_client')"> 留给客户确认</label>
                 </div>
               </div>
-              ${{g.items.length > 1 ? `<details><summary>展开查看组内 ${{g.items.length}} 个文件名</summary><ul>${{filesPreview}}${{more}}</ul></details>` : ''}}
+              ${{g.items.length > 1 ? `<details><summary>展开查看组内 ${{g.items.length}} 个文件名（点击打开原件）</summary><ul>${{filesPreview}}${{more}}</ul></details>` : ''}}
             </div>
           `;
         }}).join('') + `</div>`;
 
-    const aiBadge = (p.ai_pages || 0) > 0 && !st.fallback_mineru
-      ? `<span class="badge">AI 自处理 ${{p.ai_pages}} 页</span>` : '';
-    const aiNote = !p.reducto_ok && (p.ai_pages || 0) > 0 && !st.fallback_mineru
+    const aiBadge = eff.ai > 0 && !st.fallback_mineru
+      ? `<span class="badge">AI 自处理 ${{eff.ai}} 页</span>` : '';
+    const aiNote = !p.reducto_ok && eff.ai > 0 && !st.fallback_mineru
       ? '<div style="margin-top:6px;font-size:12px;color:#0369a1;">ℹ 本机未配 Reducto API，画册/PPT 默认由 AI 自己处理（0 付费页，不调用 MinerU/Reducto；看图页会发给当前使用的 AI 服务，只有使用本地模型时才完全留在本机）；如需改用免费 MinerU 可勾选上方选项。</div>'
       : '';
     const wi = p.website_info || {{}};
@@ -424,8 +467,8 @@ function renderProjects() {{
         <div class="proj-head">
           <div>
             <span class="proj-title">${{esc(p.project_id)}} · ${{esc(p.company)}}</span>
-            <span class="badge">免费 ${{p.mineru_pages || 0}} 页</span>
-            <span class="badge ${{overProj ? 'warn' : ''}}">画册/PPT ${{p.reducto_pages || 0}} 页</span>
+            <span class="badge">免费 ${{eff.mineru}} 页</span>
+            <span class="badge ${{overProj ? 'warn' : ''}}">画册/PPT ${{eff.reducto}} 页</span>
             ${{aiBadge}}
             <span class="badge">预计 ${{esc(p.estimate_time || '-')}}</span>
           </div>
@@ -455,7 +498,7 @@ function setMode(pid, val) {{ state[pid].mode = val; renderKpis(); }}
 function setFallback(pid, val) {{ state[pid].fallback_mineru = !!val; renderProjects(); }}
 function setSiteAction(pid, val) {{ state[pid].website_action = val; renderProjects(); }}
 function setSiteCustom(pid, val) {{ state[pid].website_custom = val; }}
-function setD(pid, gid, val) {{ state[pid].d_choices[gid] = val; }}
+function setD(pid, gid, val) {{ state[pid].d_choices[gid] = val; renderProjects(); }}
 
 function applyAllRecommended() {{
   initState();

@@ -822,7 +822,9 @@ def screen_plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, An
         "初筛规则：客户授权资料默认纳入（A）；系统/临时/空/程序文件脚本已直接判 E；"
         "`brief` 已为全部非 E 文档附带开头正文快照，并单独列出「必须读内容逐一复核」与「可能含文字的图片」。"
         "请逐一复核「必须读内容逐一复核」全部项，同时扫一遍其余文档的开头正文快照——无论文件名如何，只要内容像空壳占位就判 E（必填 reason_note）；"
-        "整份疑似竞对文章/中英文行业科普、未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
+        "带明确建站栏目/产品详情页归属的客户文案（如 Footer 文案、发展历程/工艺流程、Product_Detail_Page）直接归 A，不要当未署名草稿塞进 D；"
+        "同批次系统下载 PDF 若统一署名同一个英文公司主体且为同系列产品资料（排除竞品后），视为客户英文主体直接判 A，仅无字扫描件或归属不明的单份判 D；"
+        "整份疑似竞对文章/中英文行业科普、无归属依据的未署名草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
         "拿不准的再调 `sniff` 读前几页/前几千字。图片/视频默认留在原位作纯配图（`needs_ocr=否`），仅证书/资质/参数表/带字详情图等需识字入库的标 `needs_ocr: true`。\n"
         f"1. 运行 python \"{script}\" brief --record \"{rec}\" 看精简视图（含全部文档开头预览、待复核清单与可能含文字的图片）；\n"
         f"2. 对「必须读内容逐一复核」清单中的每个文件以及扫完开头预览仍拿不准的文档，运行 python \"{script}\" sniff --record \"{rec}\" --id <编号> 读前几页/前几千字，够判断归属和是否可用即可；\n"
@@ -1398,7 +1400,10 @@ def review_shared_record(cfg, pid, row, p):
         review = run_agent(cfg, pid, row, "review_brief",
             f"只读本地初筛简表 {brief}（已附全部文档开头正文预览和可能含文字的图片线索）及待复核深读预览 {snippets}。"
             "授权常规资料默认纳入（A）；必须逐一复核「必须读内容逐一复核」全部项，同时扫一遍其余文档的开头正文预览——"
-            "无论文件名如何，空壳占位文档判 E（必填 reason_note）；疑似竞对文章/中英文行业科普、未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
+            "无论文件名如何，空壳占位文档判 E（必填 reason_note）；"
+            "带明确建站栏目/产品详情页归属的客户文案（如 Footer 文案、发展历程/工艺流程、Product_Detail_Page）直接归 A；"
+            "同批次系统下载 PDF 若统一署名同一个英文公司主体且为同系列产品资料（排除竞品后），视为客户英文主体直接判 A，仅无字扫描件或归属不明的单份判 D；"
+            "疑似竞对文章/中英文行业科普、无归属依据的未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
             "普通产品图/厂房图保持 needs_ocr=否（纯配图），证书/资质/参数表截图等含文字图片标 needs_ocr: true。"
             f"把全部待复核项与改判写到 {decisions}，每行 JSON 含 item_id, decision (A/D/E), reason_code, reason_note（可选 needs_ocr, ask_client/cus_note）。"
             "若无待复核项且无需改判，生成空文件。不要打开共享盘。" + UNATTENDED)
@@ -1411,6 +1416,8 @@ def review_shared_record(cfg, pid, row, p):
         if execute(screen + ["check", *record_args, "--require-reviewed"]).get("verified") is not True:
             raise ValueError("共享盘初筛记录未通过校验（可能仍有未复核的 suspect_* 文件）")
         execute(screen + ["summary", *record_args])
+        # Refresh local brief after apply so review_plan sees the updated A/D/E decisions instead of the stale pre-apply snapshot.
+        execute(screen + ["brief", *record_args, "--out", str(brief)])
         p["run"].mkdir(parents=True, exist_ok=True)
         if not config.exists():
             config.write_text(json.dumps({"project_id": pid, "company": row["公司名"],
@@ -1419,8 +1426,9 @@ def review_shared_record(cfg, pid, row, p):
         d_file = build / "d-decisions.jsonl"
         d_file.unlink(missing_ok=True)
         review = run_agent(cfg, pid, row, "review_plan",
-            f"只使用本地阶段1计划 {build / 'stage1-plan.json'} 和 {brief}。项目模式 {row.get('模式') or '极速版'}。"
+            f"只使用本地阶段1计划 {build / 'stage1-plan.json'} 和已刷新的最新初筛简表 {brief}。项目模式 {row.get('模式') or '极速版'}。"
             f"对全部 d_undecided 写入 {d_file}，每行 JSON 含 item_id, decision (keep/drop/ask_client), reason。"
+            "注意：stage1-plan.json 中带 ask_client_hint（初筛已判定来源不明/疑似转载需问客户）的 D 类文件，decision 必须保持 ask_client，严禁改回 keep。"
             f"将含逐文件分流、D类建议和待处理事项的确认卡写入 {pending_card}。"
             f"如未提供官网（当前值 {row.get('官网') or '无'}），根据本地证据或公开搜索写 {build / WEBSITE_CANDIDATE}，"
             "字段 candidate_url, source, evidence, verified_in_materials。不要自行授权、提取或访问共享盘。" + UNATTENDED)

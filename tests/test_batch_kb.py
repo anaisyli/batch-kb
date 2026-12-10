@@ -1766,6 +1766,125 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             prof3 = storage_utils.load_storage_profile(work3 / batch_kb.STORAGE_PROFILE_NAME)
             self.assertEqual(Path(prof3.shared_vault_root), share / "知识库" / "示例库")
 
+    def test_confirm_page_ask_client_hint_file_links_and_dynamic_pages(self) -> None:
+        d_items = [
+            {
+                "item_id": "d-ext",
+                "name": "什么是拆卸接头.doc",
+                "folder": "科普",
+                "suffix": ".doc",
+                "pages": 0,
+                "recommended_method": "local",
+                "ask_client_hint": "请确认这是不是贵司自己的内容？",
+                "file_path": r"\\share\raw\科普\什么是拆卸接头.doc",
+                "file_uri": "file://share/raw/%E7%A7%91%E6%99%AE/%E4%BB%80%E4%B9%88%E6%98%AF%E6%8B%86%E5%8D%B8%E6%8E%A5%E5%A4%B4.doc",
+            },
+            {
+                "item_id": "d-pdf",
+                "name": "leadscloud_scan.pdf",
+                "folder": "下载",
+                "suffix": ".pdf",
+                "pages": 12,
+                "recommended_method": "reducto",
+                "hint": "来源不确定",
+                "file_path": r"\\share\raw\下载\leadscloud_scan.pdf",
+                "file_uri": "file://share/raw/%E4%B8%8B%E8%BD%BD/leadscloud_scan.pdf",
+            },
+        ]
+        groups = confirm_page.group_d_items(d_items, {})
+        by_id = {g["items"][0]["item_id"]: g for g in groups}
+        self.assertEqual(by_id["d-ext"]["default_decision"], "ask_client")
+        self.assertEqual(by_id["d-ext"]["items"][0]["file_path"], r"\\share\raw\科普\什么是拆卸接头.doc")
+        self.assertTrue(by_id["d-ext"]["items"][0]["file_uri"].startswith("file://"))
+        self.assertEqual(by_id["d-pdf"]["default_decision"], "ask_client")
+        self.assertEqual(by_id["d-pdf"]["pages"], 12)
+        self.assertEqual(by_id["d-pdf"]["recommended_method"], "reducto")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_html = Path(tmp) / "confirm.html"
+            confirm_page.build_batch_confirm_html(
+                [{
+                    "project_id": "P-920",
+                    "company": "示例科技",
+                    "owner": "张三",
+                    "mode": "极速版",
+                    "status": "待审阶段1",
+                    "plan_digest": "abc123",
+                    "mineru_pages": 0,
+                    "reducto_pages": 0,
+                    "ai_pages": 0,
+                    "reducto_unknown_pages": 0,
+                    "card_uri": "file:///card.md",
+                    "plan_uri": "file:///plan.md",
+                    "d_groups": groups,
+                }],
+                out_html,
+                {"max_reducto_pages_per_project": 200, "max_reducto_pages_per_batch": 500},
+            )
+            html = out_html.read_text(encoding="utf-8")
+        self.assertIn("function projectPages(p, st)", html)
+        self.assertIn("打开原件", html)
+        self.assertIn("leadscloud_scan.pdf", html)
+        self.assertIn("什么是拆卸接头.doc", html)
+
+    def test_review_shared_record_refreshes_brief_after_apply(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "a.txt").write_text("hello", encoding="utf-8")
+            work = root / "work"
+            rec = root / "record"
+            rec.mkdir()
+            (rec / "初筛清单.csv").write_text("item_id\n", encoding="utf-8")
+            (rec / "初筛设置.json").write_text("{}", encoding="utf-8")
+            base = work / "projects/P-001"
+            run_dir = base / "run"
+            (run_dir / batch_kb.BUILD_DIR).mkdir(parents=True)
+            (run_dir / batch_kb.BUILD_DIR / "stage1-plan.json").write_text("{}", encoding="utf-8")
+            (run_dir / batch_kb.BUILD_DIR / "stage1-plan.md").write_text("# plan\n", encoding="utf-8")
+            p = {
+                "base": base,
+                "working": base / "_working",
+                "run": run_dir,
+                "package": rec,
+                "card": base / batch_kb.CARD_NAME,
+            }
+            cfg = {"work_root": str(work), "skills_dir": str(SKILLS_ROOT)}
+            row = {"项目ID": "P-001", "公司名": "甲公司", "官网": "", "负责人": "张三", "原始资料": str(raw)}
+            events: list[str] = []
+
+            def fake_run_json(cmd, timeout=600):
+                if "screen_sources.py" in str(cmd[1]):
+                    events.append(f"screen:{cmd[2]}")
+                    if cmd[2] == "check":
+                        return {"verified": True}, ""
+                elif "kb_next.py" in str(cmd[1]):
+                    events.append(f"kb_next:{cmd[2]}")
+                    if cmd[2] == "apply-plan":
+                        return {"effective_pages": {"mineru_pages": 0, "reducto_pages": 0, "ai_pages": 0}}, ""
+                return {"ok": True}, ""
+
+            def fake_run_agent(_cfg, _pid, _row, label, _prompt):
+                events.append(f"agent:{label}")
+                if label == "review_brief":
+                    (p["working"] / "screen-decisions.jsonl").write_text('{"item_id":"1"}\n', encoding="utf-8")
+                elif label == "review_plan":
+                    (p["working"] / "stage1-card.pending.md").write_text("# card\n", encoding="utf-8")
+                return {"status": "done"}
+
+            with mock.patch.object(batch_kb, "run_json", side_effect=fake_run_json), \
+                 mock.patch.object(batch_kb, "run_agent", side_effect=fake_run_agent):
+                res = batch_kb.review_shared_record(cfg, "P-001", row, p)
+            self.assertEqual(res["status"], "done", res)
+
+            # brief must be called before review_brief AND refreshed after apply/summary before review_plan.
+            brief_indices = [i for i, e in enumerate(events) if e == "screen:brief"]
+            self.assertGreaterEqual(len(brief_indices), 2, events)
+            self.assertLess(events.index("screen:apply"), brief_indices[-1], events)
+            self.assertLess(brief_indices[-1], events.index("agent:review_plan"), events)
+
 
 if __name__ == "__main__":
     unittest.main()
