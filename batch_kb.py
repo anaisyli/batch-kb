@@ -820,10 +820,12 @@ def screen_plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, An
         f"用 compile-enterprise-knowledge 的轻量初筛复核 {row['原始资料']} 的初筛结果，然后接着做阶段 1 预检。\n"
         f"脚本已经跑完 scan，初筛记录目录：{rec}。原始资料只读：不要在原始资料目录里新建、修改、移动、删除或解压任何文件。\n"
         "初筛规则：客户授权资料默认纳入（A）；系统/临时/空/程序文件脚本已直接判 E；"
-        "命中关键词（suspect_*）和来源不明文档（网页转存式文件名、英文长标题、系统下载 PDF 等）必须逐个读前几页或前几千字后定 A/D/E，不得跳过。"
-        "整份疑似竞对文章/行业科普、未署名宣传草稿或内容不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；判 E 必须写明 reason_note。\n"
-        f"1. 运行 python \"{script}\" brief --record \"{rec}\" 看精简视图及「必须读内容逐一复核」清单；\n"
-        f"2. 对「必须读内容逐一复核」清单中的每个文件以及其他来源不明文档，逐一运行 python \"{script}\" sniff --record \"{rec}\" --id <编号> 读前几页/前几千字，够判断归属和是否可用即可；\n"
+        "`brief` 已为全部非 E 文档附带开头正文快照，并单独列出「必须读内容逐一复核」与「可能含文字的图片」。"
+        "请逐一复核「必须读内容逐一复核」全部项，同时扫一遍其余文档的开头正文快照——无论文件名如何，只要内容像空壳占位就判 E（必填 reason_note）；"
+        "整份疑似竞对文章/中英文行业科普、未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
+        "拿不准的再调 `sniff` 读前几页/前几千字。图片/视频默认留在原位作纯配图（`needs_ocr=否`），仅证书/资质/参数表/带字详情图等需识字入库的标 `needs_ocr: true`。\n"
+        f"1. 运行 python \"{script}\" brief --record \"{rec}\" 看精简视图（含全部文档开头预览、待复核清单与可能含文字的图片）；\n"
+        f"2. 对「必须读内容逐一复核」清单中的每个文件以及扫完开头预览仍拿不准的文档，运行 python \"{script}\" sniff --record \"{rec}\" --id <编号> 读前几页/前几千字，够判断归属和是否可用即可；\n"
         f"3. 把所有待复核项及改判条目逐行写进 {decisions}（每行 JSON：item_id, decision 为 A/D/E, reason_code, reason_note，"
         "可选 resource_type, needs_ocr, ask_client/cus_note），然后运行 "
         f"python \"{script}\" apply --record \"{rec}\" --decisions \"{decisions}\"；没有待复核项且无需改判时可跳过；\n"
@@ -1394,10 +1396,11 @@ def review_shared_record(cfg, pid, row, p):
         digest = record_digest(p["package"])
         execute(screen + ["brief", *record_args, "--out", str(brief), "--snippets", str(snippets)])
         review = run_agent(cfg, pid, row, "review_brief",
-            f"只读本地初筛简表 {brief} 和待复核内容预览 {snippets}。授权常规资料默认纳入（A）；"
-            "对「必须读内容逐一复核」清单里的全部文件，必须根据预览内容逐一判断 A/D/E，不可跳过："
-            "疑似竞对文章/行业科普、未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；判 E 必须写明 reason_note。"
-            f"把全部待复核项与改判写到 {decisions}，每行 JSON 含 item_id, decision (A/D/E), reason_code, reason_note（可选 ask_client/cus_note）。"
+            f"只读本地初筛简表 {brief}（已附全部文档开头正文预览和可能含文字的图片线索）及待复核深读预览 {snippets}。"
+            "授权常规资料默认纳入（A）；必须逐一复核「必须读内容逐一复核」全部项，同时扫一遍其余文档的开头正文预览——"
+            "无论文件名如何，空壳占位文档判 E（必填 reason_note）；疑似竞对文章/中英文行业科普、未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
+            "普通产品图/厂房图保持 needs_ocr=否（纯配图），证书/资质/参数表截图等含文字图片标 needs_ocr: true。"
+            f"把全部待复核项与改判写到 {decisions}，每行 JSON 含 item_id, decision (A/D/E), reason_code, reason_note（可选 needs_ocr, ask_client/cus_note）。"
             "若无待复核项且无需改判，生成空文件。不要打开共享盘。" + UNATTENDED)
         if review["status"] != "done":
             return review
