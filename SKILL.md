@@ -34,7 +34,7 @@ description: 面向优化师的批量建库助手（调用 compile-enterprise-kn
 2. **批量建库 + 自动发布共享目录 + 自动清理临时文件 + 同步批次报告**：
    - 收到 `batch-approval.json` 后运行：
      `python batch_kb.py build --approval <batch-approval.json> --auto-release`
-   - 该命令会强制校验 `plan_digest` 并计入捞回 D 类页数的 Reducto 上限，按磁盘断点自动建库到本机待发布库；建库达标（`done`、校验通过且断链数为 `0`）的项目自动发布知识库到 `知识库\<分组>\`（新原位记录目录已在共享盘上，**不再复制初筛包**，仅校验 `screen_sources.py check` 通过与 0 断链；旧包项目沿用原同步逻辑），同时自动清理该项目的本机临时 `run/` 与 `_working/`；未达标、失败或被防覆盖拦截的项目保留在本地不动。
+   - 该命令会强制校验 `plan_digest` 并计入捞回 D 类页数的 Reducto 上限；对共享盘原位初筛项目，**由父进程先在本机 `_working/record_mirror` 镜像初筛记录并代跑 `kb_next.py apply-plan` 与阶段 2 共享盘抽取/官网抓取/云端 OCR，再把 Codex 子进程隔离在本机工作区推进整理与发布**（避免 Windows 沙盒访问共享盘报 `WinError 5`，也避免子进程重跑 `apply-plan` 引发二次确认停顿）；建库达标（`done`、校验通过且断链数为 `0`）的项目自动发布知识库到 `知识库\<分组>\`（新原位记录目录已在共享盘上，**不再复制初筛包**，仅校验 `screen_sources.py check` 通过与 0 断链；旧包项目沿用原同步逻辑），同时自动清理该项目的本机临时 `run/` 与 `_working/`；未达标、失败或被防覆盖拦截的项目保留在本地不动。
    - 完成后自动生成 `reports/03_批量建库报告.md` 与 `reports/publish-selection.csv` 并连同 `batch-approval.json` 同步到 `SEO-Runs\_批量建库记录\<批次>\`；用通俗中文向用户直接汇报 **哪些已成功发布、哪些失败/拦截及具体原因**，并附上共享记录目录位置。
 3. **暂停与断点续跑**：
    - 当用户说“先暂停 / 等这步做完停下”时，在工作区根目录创建空文件 `STOP`，当前一步落盘后即停。

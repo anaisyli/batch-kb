@@ -1888,6 +1888,104 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             self.assertLess(events.index("screen:apply"), brief_indices[-1], events)
             self.assertLess(brief_indices[-1], events.index("agent:review_plan"), events)
 
+    def test_host_prepare_build_isolates_codex_from_shared_record(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "共享" / "原始资料" / "甲公司"
+            raw.mkdir(parents=True)
+            (raw / "a.txt").write_text("hello", encoding="utf-8")
+            rec = root / "共享" / "SEO-Runs" / "甲公司" / "02_初筛记录"
+            (rec / "审计记录" / "按知识库名字").mkdir(parents=True)
+            (rec / "初筛清单.csv").write_text("编号\n", encoding="utf-8")
+            (rec / "初筛设置.json").write_text(json.dumps({"roots": {"R1": str(raw)}}), encoding="utf-8")
+            (rec / "审计记录" / "按知识库名字" / "alias.txt").write_text("alias", encoding="utf-8")
+
+            work = root / "work"
+            base = work / "projects" / "P-001"
+            run_dir = base / "run"
+            (run_dir / batch_kb.BUILD_DIR).mkdir(parents=True)
+            (run_dir / "kb-config.json").write_text(json.dumps({"websites": [{"url": "https://example.com"}]}), encoding="utf-8")
+            (run_dir / batch_kb.BUILD_DIR / "run-info.json").write_text(
+                json.dumps({"packages": [str((base / "_working" / "record_mirror").resolve())]}), encoding="utf-8"
+            )
+            p = {
+                "base": base,
+                "working": base / "_working",
+                "run": run_dir,
+                "package": rec,
+                "card": base / batch_kb.CARD_NAME,
+                "logs": base / "logs",
+                "metrics": base / "logs" / "metrics.jsonl",
+                "record": True,
+            }
+            cfg = {"work_root": str(work), "skills_dir": str(SKILLS_ROOT), "staged_vault_root": str(work / "vaults"), "agent_type": "codex"}
+            row = {"项目ID": "P-001", "公司名": "甲公司", "官网": "https://example.com", "负责人": "张三", "原始资料": str(raw)}
+            spec = {"approved_by": "杨洋", "evidence": "同意开跑", "mode": "极速版", "fallback_mineru": False}
+
+            stages = iter([
+                {"stage": "stage1_plan"},
+                {"stage": "stage2_extract"},
+                {"stage": "stage2_ocr", "mineru_missing": ["x1"]},
+                {"stage": "stage2_ai_read"},
+            ])
+            host_cmds: list[list[str]] = []
+
+            def fake_run_json(cmd, timeout=600):
+                host_cmds.append(cmd)
+                if "apply-plan" in cmd:
+                    return {"effective_pages": {"mineru_pages": 11, "reducto_pages": 0}}, ""
+                return next(stages), ""
+
+            def fake_host_step(cmd, timeout=1800):
+                host_cmds.append(cmd)
+                return True, "ok"
+
+            with mock.patch.object(batch_kb, "run_json", side_effect=fake_run_json), \
+                 mock.patch.object(batch_kb, "_run_host_step", side_effect=fake_host_step):
+                local_pkg, err = batch_kb._host_prepare_build(cfg, "P-001", p, spec, None)
+
+            self.assertIsNone(err)
+            self.assertEqual(local_pkg, p["working"] / "record_mirror")
+            self.assertTrue((local_pkg / "初筛清单.csv").is_file())
+            self.assertFalse((local_pkg / "审计记录" / "按知识库名字" / "alias.txt").exists())
+            flat = [" ".join(c) for c in host_cmds]
+            self.assertTrue(any("apply-plan" in s for s in flat))
+            self.assertTrue(any("fetch_website.py" in s for s in flat))
+            self.assertTrue(any("mineru_ocr.py" in s for s in flat))
+            self.assertTrue(any("ai_read.py" in s for s in flat))
+
+            # Codex build command must NOT include --add-dir for SMB raw_dir or SMB package.
+            captured_cmd: list[str] = []
+            captured_env: dict[str, str] = {}
+
+            class DummyProc:
+                returncode = 0
+                def communicate(self, *_a, **_k):
+                    return "", ""
+
+            def fake_popen(cmd, **_kwargs):
+                captured_cmd.extend(cmd)
+                captured_env.update(_kwargs.get("env") or {})
+                return DummyProc()
+
+            prompt = batch_kb.build_prompt(cfg, row, p, True, "杨洋", "同意开跑", "极速版", False, None)
+            self.assertNotIn("apply-plan --out", prompt)
+            self.assertIn(str(local_pkg), prompt)
+
+            with mock.patch.object(batch_kb, "resolve_agent", return_value=["codex"]), \
+                 mock.patch.object(batch_kb.subprocess, "Popen", side_effect=fake_popen):
+                batch_kb.run_agent(cfg, "P-001", row, "build1", prompt)
+
+            self.assertNotIn(str(raw), captured_cmd)
+            self.assertNotIn(str(rec), captured_cmd)
+            self.assertEqual(captured_env.get("BATCH_KB_PACKAGE"), str(local_pkg))
+
+            # Restoring run-info.json puts back the canonical shared record path.
+            batch_kb._restore_run_info_package(p, None)
+            restored = json.loads((run_dir / batch_kb.BUILD_DIR / "run-info.json").read_text(encoding="utf-8"))
+            self.assertEqual(restored["packages"], [str(rec)])
+
 
 if __name__ == "__main__":
     unittest.main()

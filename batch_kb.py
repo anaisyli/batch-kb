@@ -545,16 +545,17 @@ def package_ok(cfg: dict[str, Any], pid: str, *, use_cache: bool = True, raw_dir
     return ok
 
 
-def kb_stage(cfg: dict[str, Any], pid: str) -> dict[str, Any]:
+def kb_stage(cfg: dict[str, Any], pid: str, *, package_override: Path | None = None) -> dict[str, Any]:
     p = proj_paths(cfg, pid)
     vault = staged_vault_of(cfg, pid)
     if not (p["run"] / BUILD_DIR).is_dir():
         if vault and (vault / RECEIPT_REL).is_file():
             return {"stage": "done", "verified": True, "published": True, "gate": "none", "from_vault_only": True}
         return {"stage": "not_started", "gate": "none"}
+    pkg = package_override if package_override is not None else p["package"]
     cmd = [
         sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_next.py")), "status",
-        "--out", str(p["run"]), "--package", str(p["package"]),
+        "--out", str(p["run"]), "--package", str(pkg),
     ]
     if vault:
         cmd += ["--vault", str(vault)]
@@ -626,8 +627,19 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
     staged_root = str(Path(cfg["staged_vault_root"]).resolve())
 
     local_review = label in {"review_brief", "review_plan"}
+    local_build = (p["working"] / "record_mirror").is_dir()
     if agent_type == "codex" and local_review:
         cmd = base_cmd + ["-C", str(p["base"]), "--output-schema", str(schema), "-o", str(result_file), "-"]
+    elif agent_type == "codex" and local_build:
+        # Stage 1 apply-plan and Stage 2 SMB/cloud extraction already ran on the host; keep Codex inside local workspace.
+        cmd = base_cmd + [
+            "-C", str(p["base"]),
+            "--add-dir", skills_dir,
+            "--add-dir", staged_root,
+            "--output-schema", str(schema),
+            "-o", str(result_file),
+            "-",
+        ]
     elif agent_type == "codex":
         cmd = base_cmd + [
             "-C", str(p["base"]),
@@ -646,6 +658,8 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
         log(f"{pid} [{label}] 演示模式，不调用 AI。命令：{' '.join(cmd)}")
         return {"status": "dry_run", "stage": "", "summary": "演示模式未执行", "human_action": ""}
 
+    pkg_for_env = str(p["working"] / "record_mirror") if local_build else str(p["package"])
+    raw_for_env = pkg_for_env if local_build else raw_dir
     env = dict(
         os.environ,
         PYTHONIOENCODING="utf-8",
@@ -653,8 +667,8 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
         BATCH_KB_PROJECT_ID=pid,
         BATCH_KB_COMPANY=row.get("公司名", ""),
         BATCH_KB_PROJECT_BASE=str(p["base"]),
-        BATCH_KB_PACKAGE=str(p["package"]),
-        BATCH_KB_RAW_DIR=raw_dir,
+        BATCH_KB_PACKAGE=pkg_for_env,
+        BATCH_KB_RAW_DIR=raw_for_env,
         BATCH_KB_SKILLS_DIR=skills_dir,
         BATCH_KB_VAULT_ROOT=staged_root,
         BATCH_KB_RESULT_FILE=str(result_file),
@@ -713,12 +727,16 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
 # ---------- 提示词 ----------
 
 def basics(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) -> str:
+    local_pkg = p["working"] / "record_mirror" if p.get("record") and (p["working"] / "record_mirror").is_dir() else p["package"]
     return (
         f"- 项目ID：{row['项目ID']}\n"
         f"- 公司名：{row['公司名']}\n"
         f"- 官网：{row['官网'] or '无'}\n"
         f"- 内容运营负责人：{row['负责人']}\n"
-        + (f"- 初筛记录目录（原始资料只读，原件留在原处）：{p['package']}\n" if p.get("record") else f"- 初筛包：{p['package']}\n")
+        + (
+            f"- 初筛记录目录（本机只读镜像，原件留在共享盘；run_pipeline / kb_next 请传本路径，kb_project --source-root 写 {p['package']}）：{local_pkg}\n"
+            if p.get("record") else f"- 初筛包：{p['package']}\n"
+        )
         + f"- Obsidian 知识库统一根目录：{cfg['staged_vault_root']}\n"
         f"- 运行目录（固定用这个，不要另建临时目录）：{p['run']}\n"
         f"- 配置文件：{p['run'] / 'kb-config.json'}"
@@ -856,7 +874,15 @@ def build_prompt(
     d_file: Path | None,
 ) -> str:
     head = f"用 compile-enterprise-knowledge 继续推进这个项目：\n{basics(cfg, row, p)}\n\n"
-    if first:
+    local_mirror = p["working"] / "record_mirror"
+    if p.get("record") and local_mirror.is_dir():
+        head += (
+            f"阶段 1 已由 {approver} 通过确认页批准并由宿主完成 apply-plan 落盘，阶段 2 共享盘抽取、官网抓取与云端 OCR 也已由宿主完成。\n"
+            f"【沙盒规则】严禁访问共享盘原件或原始资料目录；后续所有 `kb_next.py`、`run_pipeline.py` 一律传本机只读镜像 `--package \"{local_mirror}\"`"
+            f"（`kb_project.py --source-root` 仍写 `{p['package']}` 仅作文本登记）。\n"
+            f"请先运行 `kb_next.py status --out \"{p['run']}\" --package \"{local_mirror}\"` 从当前磁盘阶段接上进度并推进直到发布到上面的本地知识库根目录；第一次发布前运行 kb_project.py 时直接带 --confirm。\n"
+        )
+    elif first:
         flags = mode_flag_for(mode)
         if fallback_mineru:
             flags += " --fallback-mineru"
@@ -871,7 +897,7 @@ def build_prompt(
     else:
         head += "先运行 kb_next.py status 从磁盘接上进度，再继续推进直到发布到上面的本地知识库根目录。\n"
     return head + (
-        "若阶段 2 状态提示 `ai_missing`（例如无 Reducto Key 时画册/PPT 由 AI 自己处理），请运行 `ai_read.py export` 导出图片、AI 看图转写后运行 `ai_read.py collect`，再重跑 `run_pipeline.py --images all`。\n"
+        "若阶段 2 状态提示 `ai_missing`（例如无 Reducto Key 时画册/PPT 由 AI 自己处理），请直接查看已导出到本机运行目录的图片并运行 `ai_read.py collect`，再重跑 `run_pipeline.py --images all`。\n"
         "目标是本地发布完成（kb_next.py status 显示 done）。如上下文接近上限，请在阶段边界停下并回 continue，脚本会自动续跑下一轮。\n"
         + UNATTENDED
     )
@@ -1756,6 +1782,143 @@ def _approved_reducto_pages(cfg: dict[str, Any], p: dict[str, Path], spec: dict[
     return int(pages) if isinstance(pages, (int, float)) else None
 
 
+def _mirror_record_locally(p: dict[str, Any]) -> Path:
+    """Mirror SMB screening record metadata/unpacked docs to local working dir so Codex sandbox never touches UNC."""
+    mirror = p["working"] / "record_mirror"
+    mirror.mkdir(parents=True, exist_ok=True)
+    _copy_package_without_hardlinks(p["package"], mirror)
+    return mirror
+
+
+def _restore_run_info_package(p: dict[str, Any], vault: Path | None) -> None:
+    """Replace temporary local record_mirror path in run-info.json with the canonical shared record path."""
+    if not p.get("record"):
+        return
+    mirror_str = str((p["working"] / "record_mirror").resolve())
+    real_str = str(p["package"])
+    candidates = [p["run"] / BUILD_DIR / "run-info.json"]
+    if vault is not None:
+        candidates.append(vault / "05_数据与审核" / "50_运行记录" / "状态" / "run-info.json")
+    for info_path in candidates:
+        if not info_path.is_file():
+            continue
+        try:
+            data = json.loads(info_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        pkgs = data.get("packages")
+        if not isinstance(pkgs, list):
+            continue
+        updated = [real_str if str(x) == mirror_str else x for x in pkgs]
+        if updated != pkgs:
+            data["packages"] = updated
+            info_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_host_step(cmd: list[str], timeout: int = 1800) -> tuple[bool, str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    if proc.returncode == 0:
+        return True, (proc.stdout or "").strip()
+    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    return False, detail[-1000:]
+
+
+def _host_prepare_build(
+    cfg: dict[str, Any],
+    pid: str,
+    p: dict[str, Any],
+    spec: dict[str, Any],
+    d_file: Path | None,
+) -> tuple[Path, dict[str, Any] | None]:
+    """Run Stage 1 apply-plan and Stage 2 SMB/cloud extraction on the host, then expose local record_mirror."""
+    if not p.get("record") or DRY_RUN:
+        return p["package"], None
+
+    kb = [sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_next.py"))]
+    run_cfg = p["run"] / "kb-config.json"
+    vault = staged_vault_of(cfg, pid)
+    timeout = int(cfg.get("round_timeout_minutes", 180)) * 60
+
+    local_pkg = _mirror_record_locally(p)
+    st = kb_stage(cfg, pid, package_override=local_pkg)
+
+    if st.get("stage") in ("not_started", "stage1_plan"):
+        cmd = kb + [
+            "apply-plan", "--out", str(p["run"]), "--config", str(run_cfg),
+            "--approved-by", spec["approved_by"], "--evidence", spec["evidence"],
+        ]
+        if d_file and d_file.is_file():
+            cmd += ["--d-decisions", str(d_file)]
+        cmd += mode_flag_for(spec["mode"]).split()
+        if spec.get("fallback_mineru"):
+            cmd.append("--fallback-mineru")
+        data, err = run_json(cmd, timeout=timeout)
+        if not data or data.get("error"):
+            return local_pkg, {"status": "need_human", "summary": "阶段 1 授权落盘失败", "human_action": err or str(data)}
+        st = kb_stage(cfg, pid, package_override=local_pkg)
+
+    if st.get("stage") in ("stage2_extract", "stage2_ocr", "stage2_ai_read"):
+        try:
+            kb_cfg = json.loads(run_cfg.read_text(encoding="utf-8")) if run_cfg.is_file() else {}
+        except (OSError, json.JSONDecodeError):
+            kb_cfg = {}
+        if isinstance(kb_cfg, dict) and kb_cfg.get("websites") and not (p["run"] / BUILD_DIR / "website" / "fetch-report.json").is_file():
+            fetch_cmd = [
+                sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "fetch_website.py")),
+                "--out", str(p["run"]), "--config", str(run_cfg),
+            ]
+            if vault and vault.is_dir():
+                fetch_cmd += ["--vault", str(vault)]
+            ok, detail = _run_host_step(fetch_cmd, timeout=timeout)
+            if not ok:
+                return local_pkg, {"status": "need_human", "summary": "官网抓取失败", "human_action": detail}
+
+        pipe_cmd = [
+            sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "run_pipeline.py")),
+            "--package", str(local_pkg), "--out", str(p["run"]), "--config", str(run_cfg), "--images", "all",
+        ]
+        if vault and vault.is_dir():
+            pipe_cmd += ["--vault", str(vault)]
+        if st.get("stage") == "stage2_extract" or not (p["run"] / BUILD_DIR / "routes.json").is_file():
+            ok, detail = _run_host_step(pipe_cmd, timeout=timeout)
+            if not ok:
+                return local_pkg, {"status": "failed", "summary": "阶段 2 来源提取失败", "human_action": detail}
+            st = kb_stage(cfg, pid, package_override=local_pkg)
+
+        ocr_ran = False
+        if st.get("mineru_missing"):
+            ok, detail = _run_host_step([
+                sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "mineru_ocr.py")),
+                "run", "--out", str(p["run"]), "--package", str(local_pkg), "--config", str(run_cfg),
+            ], timeout=timeout)
+            if not ok:
+                return local_pkg, {"status": "need_human", "summary": "MinerU 云端识别未完成", "human_action": detail}
+            ocr_ran = True
+        if st.get("reducto_missing"):
+            ok, detail = _run_host_step([
+                sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "reducto_ocr.py")),
+                "run", "--out", str(p["run"]), "--package", str(local_pkg), "--config", str(run_cfg),
+            ], timeout=timeout)
+            if not ok:
+                return local_pkg, {"status": "need_human", "summary": "Reducto 云端识别未完成", "human_action": detail}
+            ocr_ran = True
+        if ocr_ran:
+            ok, detail = _run_host_step(pipe_cmd, timeout=timeout)
+            if not ok:
+                return local_pkg, {"status": "failed", "summary": "阶段 2 合入 OCR 结果失败", "human_action": detail}
+            st = kb_stage(cfg, pid, package_override=local_pkg)
+
+        if st.get("stage") == "stage2_ai_read":
+            ok, detail = _run_host_step([
+                sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "ai_read.py")),
+                "export", "--out", str(p["run"]), "--package", str(local_pkg),
+            ], timeout=timeout)
+            if not ok:
+                return local_pkg, {"status": "failed", "summary": "导出 AI 看图页失败", "human_action": detail}
+
+    return local_pkg, None
+
+
 def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
     work = Path(cfg["work_root"])
     approvals = _resolve_build_approvals(work, cfg, tasks, args)
@@ -1810,13 +1973,25 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
         row, p, spec = tasks[pid], proj_paths(cfg, pid), approvals[pid]
         d_file: Path | None = spec.get("d_file")
 
+        local_pkg, prep_err = _host_prepare_build(cfg, pid, p, spec, d_file)
+        pkg_override = local_pkg if (p.get("record") and not DRY_RUN) else None
+        if prep_err is not None:
+            after = kb_stage(cfg, pid, package_override=pkg_override)
+            gate = classify_gate(after, prep_err)
+            update_task(work, tasks, pid,
+                        状态="需人处理" if prep_err["status"] == "need_human" else "失败",
+                        阶段=STAGE_CN.get(after["stage"], after["stage"]),
+                        问题类别=gate, 最近说明=prep_err["summary"], 需人处理=prep_err["human_action"])
+            return
+
         stalled = 0
         for round_no in range(1, max_rounds + 1):
             if stop_requested(cfg):
                 log(f"{pid} 收到 STOP 文件，停在当前磁盘进度。")
                 return
-            before = kb_stage(cfg, pid)
+            before = kb_stage(cfg, pid, package_override=pkg_override)
             if before["stage"] == "done":
+                _restore_run_info_package(p, staged_vault_of(cfg, pid))
                 update_task(work, tasks, pid, 状态="已建库(本地)", 阶段="已建库(本地)", 问题类别="", 需人处理="")
                 return
             first = before["stage"] in ("stage1_plan", "not_started")
@@ -1828,10 +2003,11 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
             )
             if DRY_RUN:
                 return
-            after = kb_stage(cfg, pid)
+            after = kb_stage(cfg, pid, package_override=pkg_override)
             update_task(work, tasks, pid, 阶段=STAGE_CN.get(after["stage"], after["stage"]),
                         最近说明=res["summary"], 需人处理=res["human_action"])
             if after["stage"] == "done":
+                _restore_run_info_package(p, staged_vault_of(cfg, pid))
                 update_task(work, tasks, pid, 状态="已建库(本地)", 问题类别="", 需人处理="")
                 log(f"{pid} 本地建库完成。")
                 return
