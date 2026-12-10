@@ -371,7 +371,7 @@ function esc(s) {{
 }}
 
 const METHOD_CN = {{ mineru: 'MinerU 免费', reducto: 'Reducto 付费', ai: 'AI 自处理', local: '本地直读' }};
-const DOWNLOAD_EXT_RE = /\.(docx?|xlsx?|pptx?|csv|zip|rar|7z|dwg|dxf)$/i;
+const DOWNLOAD_EXT_RE = /\\.(docx?|xlsx?|pptx?|csv|zip|rar|7z|dwg|dxf)$/i;
 
 function isDownloadFile(nameOrPath) {{
   return DOWNLOAD_EXT_RE.test(String(nameOrPath || ''));
