@@ -393,6 +393,7 @@ class IdClaimer:
     """
 
     def __init__(self, skills_dir: Path, profile: StorageProfile) -> None:
+        self.profile = profile
         self.root = Path(profile.claim_root) if profile.claim_root else None
         self.runs_root = Path(profile.project_archive_root) if profile.project_archive_root else None
         self.group = profile.group or (Path(profile.shared_vault_root).name if profile.shared_vault_root else "")
@@ -413,24 +414,37 @@ class IdClaimer:
     def locate(self, tasks: dict[str, dict[str, str]], raw_dir: str, company: str, folder: str) -> tuple[str, str]:
         """Phase 1, claims nothing: (ID this workspace already gave the raw folder or "", project folder).
         Raises ValueError for a problem a person must fix."""
-        raw_key = os.path.normcase(os.path.abspath(raw_dir))
+        known = ""
+        def location(path: str) -> str:
+            return os.path.normcase(os.path.realpath(to_canonical_path(path, self.profile)))
+
+        raw_key = location(raw_dir)
         for pid, row in tasks.items():
-            if os.path.normcase(os.path.abspath(row.get("原始资料") or "")) == raw_key:
-                return pid, row.get("项目文件夹") or folder
+            if row.get("原始资料") and location(row["原始资料"]) == raw_key:
+                if row.get("公司名") and row["公司名"].strip().casefold() != company.strip().casefold():
+                    raise ValueError(f"{pid} 的任务清单公司为「{row['公司名']}」，本次为「{company}」，请核对")
+                saved = row.get("项目文件夹") or ""
+                if _folder_ok(saved):
+                    if _folder_ok(folder) and saved.casefold() != folder.casefold():
+                        raise ValueError(f"{pid} 的任务清单档案目录为「{saved}」，本次为「{folder}」，请核对")
+                    folder = saved
+                known = pid
+                break
         if not _folder_ok(folder):
             folder, hits = match_project_folder(self.runs_root, company, raw_dir)
             if hits:
                 raise ValueError(f"{company}：项目档案目录 {self.runs_root} 下有多个候选文件夹（{'、'.join(hits)}），"
                                  "请在导入清单的「项目文件夹」列写明一个再导入，避免同一个客户领两个号")
-        return "", folder
+        return known, folder
 
     def take(self, hint: str, raw_dir: str, company: str, folder: str, owner: str = "",
-             website: str = "") -> tuple[str, str]:
+             website: str = "", required_id: str = "") -> tuple[str, str]:
         """Phase 2, only after every project passed locate(): reuse the card's number or claim one."""
         record = self.runs_root / folder / RECORD_DIR
         try:
             got = self.module.claim_for_project(self.root, record, company=company, group=self.group, owner=owner,
-                                                website=website, raw_dirs=[raw_dir], wanted=hint,
+                                                website=website, raw_dirs=[to_canonical_path(raw_dir, self.profile)],
+                                                wanted=hint, required_id=required_id,
                                                 progress_root=self.progress_root, vault_root=self.vault_root)
         except self.module.ClaimError as exc:
             raise SystemExit(f"{exc}。领不到号就不开工：请确认已连上共享盘后重跑 init。") from exc
@@ -1229,7 +1243,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     new_fps: list[tuple[str, str]] = []
 
     def same_place(a: str, b: str) -> bool:
-        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+        if claimer.on:
+            a, b = to_canonical_path(a, profile), to_canonical_path(b, profile)
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
     def register(pid: str, raw_dir: str, fields: dict[str, str]) -> None:
         nonlocal added
@@ -1252,6 +1268,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                         f"{pid} 的原始资料目录 {raw_dir} 内容已变化，为防误用旧初筛包或旧建库结果，请换新项目编号或新工作区后重跑"
                     )
                     return
+            if claimer.on:
+                tasks[pid]["项目文件夹"] = fields["项目文件夹"]
             # Re-listed projects join this import's batch (resume), except ones already published.
             if tasks[pid].get("状态") == "已发布共享":
                 kept_published.append(pid)
@@ -1332,9 +1350,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             folder_owner[key] = raw_dir
             located.append((known, hint, raw_dir, fields))
         if not problems:
-            for known, hint, raw_dir, fields in located:
-                pid, note = (known, "") if known else claimer.take(
-                    hint, raw_dir, fields["公司名"], fields["项目文件夹"], fields.get("负责人", ""), fields.get("官网", ""))
+            for known, hint, raw_dir, fields in sorted(located, key=lambda item: not item[0]):
+                pid, note = claimer.take(
+                    hint, raw_dir, fields["公司名"], fields["项目文件夹"], fields.get("负责人", ""), fields.get("官网", ""), known)
                 if note:
                     claim_notes.append(note)
                 register(pid, raw_dir, fields)

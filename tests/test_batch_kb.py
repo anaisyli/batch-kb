@@ -2075,6 +2075,31 @@ class ClaimMachineTests(unittest.TestCase):
             self.assertEqual(sorted(batch_kb.load_tasks(root / "work2")), ["P-012", "P-013"])
             self.assertEqual(len(list((root / "_发号机").glob("*.claim"))), 13)
 
+    def test_init_migrates_fixed_legacy_id_or_refuses_ambiguous_claim(self):
+        for occupied in (False, True):
+            with self.subTest(occupied=occupied), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                raw = root / "原始资料" / "九组" / "P-017_示例甲"
+                raw.mkdir(parents=True)
+                (raw / "a.txt").write_text("x")
+                work = root / "work"
+                batch_kb.main(["init", "--work-root", str(work), "--raw-root", str(raw.parent)])
+                tasks_file = work / batch_kb.TASKS_NAME
+                before = tasks_file.read_bytes()
+                claims = root / "_发号机"
+                if occupied:
+                    claims.mkdir()
+                    (claims / "P-017.claim").touch()
+                    with self.assertRaisesRegex(SystemExit, "旧号 P-017 已登记"):
+                        self._init(root, work)
+                    self.assertEqual(tasks_file.read_bytes(), before)
+                    self.assertFalse(list((root / "SEO-Runs").rglob("项目卡.json")))
+                else:
+                    self._init(root, work)
+                    self.assertTrue((claims / "P-017.claim").exists())
+                    card = root / "SEO-Runs" / "示例甲" / "02_初筛记录" / "项目卡.json"
+                    self.assertEqual(json.loads(card.read_text("utf-8"))["project_id"], "P-017")
+
     def test_init_skips_non_client_folders_and_claims_nothing_when_one_project_is_unclear(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
