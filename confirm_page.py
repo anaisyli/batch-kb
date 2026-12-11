@@ -318,6 +318,7 @@ function initState() {{
       fallback_mineru: !!p.fallback_mineru,
       website_action: hasVerifiedCandidate ? 'use_candidate' : 'skip',
       website_custom: '',
+      website_max_pages: Number(p.website_max_pages || 150),
       d_choices: dMap
     }};
   }}
@@ -472,6 +473,15 @@ function renderProjects() {{
     const customInput = st.website_action === 'custom'
       ? `<div><input type="text" class="site-custom" placeholder="请输入要抓取的官网网址，如 https://www.example.com" value="${{esc(st.website_custom)}}" oninput="setSiteCustom('${{p.project_id}}', this.value)" /></div>`
       : '';
+    const siteLimitSelect = st.website_action !== 'skip'
+      ? `<label style="margin-left:8px;">抓取上限：
+          <select onchange="setSiteMaxPages('${{p.project_id}}', this.value)">
+            <option value="150" ${{Number(st.website_max_pages) === 150 ? 'selected' : ''}}>默认 150 页</option>
+            <option value="300" ${{Number(st.website_max_pages) === 300 ? 'selected' : ''}}>大站 300 页</option>
+            <option value="500" ${{Number(st.website_max_pages) === 500 ? 'selected' : ''}}>超大站 500 页</option>
+          </select>
+        </label>`
+      : '';
     const siteHtml = `
       <div class="site-box">
         <div class="site-head">
@@ -483,6 +493,7 @@ function renderProjects() {{
           ${{useCandidateRadio}}
           <label><input type="radio" name="site_${{p.project_id}}" value="custom" ${{st.website_action === 'custom' ? 'checked' : ''}} onchange="setSiteAction('${{p.project_id}}','custom')"> 改成别的网址</label>
           <label><input type="radio" name="site_${{p.project_id}}" value="skip" ${{st.website_action === 'skip' ? 'checked' : ''}} onchange="setSiteAction('${{p.project_id}}','skip')"> 不抓官网</label>
+          ${{siteLimitSelect}}
         </div>
         ${{customInput}}
       </div>
@@ -537,6 +548,7 @@ function setMode(pid, val) {{ state[pid].mode = val; renderKpis(); }}
 function setFallback(pid, val) {{ state[pid].fallback_mineru = !!val; renderProjects(); }}
 function setSiteAction(pid, val) {{ state[pid].website_action = val; renderProjects(); }}
 function setSiteCustom(pid, val) {{ state[pid].website_custom = val; }}
+function setSiteMaxPages(pid, val) {{ state[pid].website_max_pages = Number(val) || 150; }}
 function setD(pid, gid, val) {{ state[pid].d_choices[gid] = val; renderProjects(); }}
 
 function applyAllRecommended() {{
@@ -588,6 +600,7 @@ function exportApproval() {{
       fallback_mineru: st.fallback_mineru,
       website_action: st.website_action || 'skip',
       website_url: siteUrl,
+      website_max_pages: st.website_action === 'skip' ? 0 : (Number(st.website_max_pages) || 150),
       d_decisions: dFlat
     }};
   }}

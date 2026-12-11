@@ -32,6 +32,9 @@ class StorageProfile:
     shared_batch_reports_root: str = ""
     project_archive_root: str = ""  # 项目档案目录（SEO-Runs）；有值时新项目走原位初筛记录
     registry_dir: str = ""
+    claim_root: str = ""  # ADR-0004 发号机（共享盘根目录 _发号机）；空 = 不领号，沿用任务清单里的编号
+    progress_root: str = ""  # ADR-0004 本组进度卡目录（<组>\_进度）；空 = 不写进度卡
+    group: str = ""  # 本组名，写进进度卡和项目卡
     canonical_unc_prefix: str = ""
     drive_mappings: dict[str, str] = field(default_factory=dict)
     max_reducto_pages_per_batch: int = 500
@@ -79,6 +82,9 @@ def load_storage_profile(path: Path | None) -> StorageProfile:
         shared_batch_reports_root=str(data.get("shared_batch_reports_root") or ""),
         project_archive_root=str(data.get("project_archive_root") or ""),
         registry_dir=str(data.get("registry_dir") or ""),
+        claim_root=str(data.get("claim_root") or ""),
+        progress_root=str(data.get("progress_root") or ""),
+        group=str(data.get("group") or ""),
         canonical_unc_prefix=str(data.get("canonical_unc_prefix") or ""),
         drive_mappings={str(k).upper(): str(v) for k, v in (data.get("drive_mappings") or {}).items()},
         max_reducto_pages_per_batch=int(data.get("max_reducto_pages_per_batch") or 500),

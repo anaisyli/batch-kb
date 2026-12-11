@@ -1921,7 +1921,7 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             }
             cfg = {"work_root": str(work), "skills_dir": str(SKILLS_ROOT), "staged_vault_root": str(work / "vaults"), "agent_type": "codex"}
             row = {"项目ID": "P-001", "公司名": "甲公司", "官网": "https://example.com", "负责人": "张三", "原始资料": str(raw)}
-            spec = {"approved_by": "杨洋", "evidence": "同意开跑", "mode": "极速版", "fallback_mineru": False}
+            spec = {"approved_by": "优化师A", "evidence": "同意开跑", "mode": "极速版", "fallback_mineru": False}
 
             stages = iter([
                 {"stage": "stage1_plan"},
@@ -1969,7 +1969,7 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
                 captured_env.update(_kwargs.get("env") or {})
                 return DummyProc()
 
-            prompt = batch_kb.build_prompt(cfg, row, p, True, "杨洋", "同意开跑", "极速版", False, None)
+            prompt = batch_kb.build_prompt(cfg, row, p, True, "优化师A", "同意开跑", "极速版", False, None)
             self.assertNotIn("apply-plan --out", prompt)
             self.assertIn(str(local_pkg), prompt)
 
@@ -1985,6 +1985,113 @@ Path(os.environ["BATCH_KB_RESULT_FILE"]).write_text(json.dumps({"status": "done"
             batch_kb._restore_run_info_package(p, None)
             restored = json.loads((run_dir / batch_kb.BUILD_DIR / "run-info.json").read_text(encoding="utf-8"))
             self.assertEqual(restored["packages"], [str(rec)])
+
+    def test_website_max_pages_confirm_page_and_report_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_html = root / "confirm.html"
+            confirm_page.build_batch_confirm_html(
+                [{
+                    "project_id": "P-930",
+                    "company": "大站科技",
+                    "owner": "张三",
+                    "mode": "极速版",
+                    "status": "待审阶段1",
+                    "plan_digest": "digest930",
+                    "mineru_pages": 0,
+                    "reducto_pages": 0,
+                    "ai_pages": 0,
+                    "website_info": {"candidate_url": "https://www.bigsite.example", "source": "task_csv", "verified_in_materials": True},
+                    "d_groups": [],
+                }],
+                out_html,
+            )
+            html = out_html.read_text(encoding="utf-8")
+            self.assertIn("setSiteMaxPages", html)
+            self.assertIn("大站 300 页", html)
+            self.assertIn("超大站 500 页", html)
+            self.assertIn("website_max_pages", html)
+
+            work = root / "work"
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "a.txt").write_text("a", encoding="utf-8")
+            c1 = write_csv(root / "p.csv", [["P-930", "大站科技", "", "张三", str(raw), "极速版"]])
+            self.assertEqual(batch_kb.main(["init", "--work-root", str(work), "--csv", str(c1)]), 0)
+            cfg = batch_kb.load_config(work)
+            tasks = batch_kb.load_tasks(work)
+            p_info = batch_kb.proj_paths(cfg, "P-930")
+            p_info["run"].mkdir(parents=True, exist_ok=True)
+            cfg_file = p_info["run"] / "kb-config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+            batch_kb._apply_confirmed_website(work, tasks, "P-930", p_info, {
+                "website_action": "use_candidate",
+                "website_url": "https://www.bigsite.example",
+                "website_max_pages": 300,
+            })
+            saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg["website_max_pages"], 300)
+
+            web_dir = p_info["run"] / batch_kb.BUILD_DIR / "website"
+            web_dir.mkdir(parents=True, exist_ok=True)
+            (web_dir / "fetch-report.json").write_text(json.dumps({
+                "fetched": 150, "max_pages": 150, "hit_page_limit": True, "remaining_urls": 85,
+            }), encoding="utf-8")
+            note = batch_kb._website_limit_note(p_info, None, {})
+            self.assertIn("官网满 150 页上限", note)
+            self.assertIn("85 个站内链接未抓", note)
+
+
+class ClaimMachineTests(unittest.TestCase):
+    """ADR-0004: with a 发号机, init takes company-wide numbers, writes 项目卡.json and progress cards."""
+
+    def _init(self, root: Path, work: Path) -> None:
+        profile = work / "storage-profile.json"
+        storage_utils.save_storage_profile(profile, storage_utils.StorageProfile(
+            shared_vault_root=str(root / "知识库" / "九组"), project_archive_root=str(root / "SEO-Runs")))
+        rc = batch_kb.main(["init", "--work-root", str(work), "--raw-root", str(root / "原始资料" / "九组"),
+                            "--skills-dir", str(SKILLS_ROOT), "--storage-profile", str(profile),
+                            "--claim-root", str(root / "_发号机"), "--progress-root", str(root / "九组" / "_进度")])
+        self.assertEqual(rc, 0)
+
+    def test_init_claims_numbers_and_reuses_them(self) -> None:
+        claim_id = batch_kb._compile_module(SKILLS_ROOT, "claim_id")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("示例甲客户提供知识库", "P-003_示例乙"):
+                (root / "原始资料" / "九组" / name).mkdir(parents=True)
+                (root / "原始资料" / "九组" / name / "a.txt").write_text("x", encoding="utf-8")
+            claim_id.seed(root / "_发号机", "P-011")
+            self._init(root, root / "work1")
+            tasks = batch_kb.load_tasks(root / "work1")
+            # P-003 is taken by the seed, so 示例乙 gets a fresh number instead of colliding
+            self.assertEqual(sorted((t["公司名"], pid) for pid, t in tasks.items()), [("示例乙", "P-012"), ("示例甲", "P-013")])
+            card = json.loads((root / "SEO-Runs" / "示例甲" / "02_初筛记录" / "项目卡.json").read_text(encoding="utf-8"))
+            self.assertEqual(card["project_id"], "P-013")
+            progress = sorted(p.name.split("__")[0] for p in (root / "九组" / "_进度").glob("*.json"))
+            self.assertEqual(progress, ["P-012", "P-013"])
+            # Another computer importing the same folders reuses the cards: no new numbers
+            self._init(root, root / "work2")
+            self.assertEqual(sorted(batch_kb.load_tasks(root / "work2")), ["P-012", "P-013"])
+            self.assertEqual(len(list((root / "_发号机").glob("*.claim"))), 13)
+
+    def test_init_skips_non_client_folders_and_claims_nothing_when_one_project_is_unclear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "原始资料" / "九组"
+            for name in ("_归档", ".git", "新建文件夹", "空客户", "甲公司", "乙公司"):
+                (raw / name).mkdir(parents=True)
+            for name in ("_归档", ".git", "新建文件夹", "甲公司", "乙公司"):
+                (raw / name / "a.txt").write_text("x", encoding="utf-8")
+            (root / "SEO-Runs" / "乙公司").mkdir(parents=True)
+            (root / "SEO-Runs" / "乙公司SEO").mkdir(parents=True)  # two candidate folders for 乙公司
+            with self.assertRaises(SystemExit):
+                self._init(root, root / "work")
+            self.assertFalse(list((root / "_发号机").glob("*.claim")) if (root / "_发号机").exists() else [])
+            self.assertFalse(list((root / "SEO-Runs").rglob("项目卡.json")))
+            (root / "SEO-Runs" / "乙公司SEO").rmdir()
+            self._init(root, root / "work")
+            self.assertEqual(sorted(t["公司名"] for t in batch_kb.load_tasks(root / "work").values()), ["乙公司", "甲公司"])
 
 
 if __name__ == "__main__":

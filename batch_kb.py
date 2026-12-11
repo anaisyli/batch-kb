@@ -202,8 +202,8 @@ def load_tasks(work_root: Path) -> dict[str, dict[str, str]]:
             if not pid:
                 continue
             item = {c: (row.get(c) or "").strip() for c in COLUMNS}
-            if not item["模式"] and row.get("极简版"):
-                item["模式"] = "极简版" if row.get("极简版") == "是" else "完整版"
+            if item["模式"] == "极简版":  # --fast was removed (2026-12-11); old task lists fall back to 极速版
+                item["模式"] = "极速版"
             if not item["模式"]:
                 item["模式"] = "极速版"
             if not item["跳过"]:
@@ -228,6 +228,54 @@ def update_task(work_root: Path, tasks: dict[str, dict[str, str]], pid: str, **f
     with _io_lock:
         tasks[pid].update({k: v for k, v in fields.items() if k in COLUMNS}, 更新时间=now())
     save_tasks(work_root, tasks)
+    write_progress(work_root, tasks, pid)
+
+
+_progress_cache: dict[str, Any] = {}
+
+
+def _progress_target(work_root: Path) -> tuple[Any, StorageProfile] | None:
+    key = str(Path(work_root).resolve())
+    if key not in _progress_cache:
+        target = None
+        try:
+            cfg = json.loads((Path(work_root) / CONFIG_NAME).read_text(encoding="utf-8"))
+            prof_path = cfg.get("storage_profile") or str(Path(work_root) / STORAGE_PROFILE_NAME)
+            profile = load_storage_profile(Path(prof_path))
+            if profile.progress_root:
+                module = _compile_module(Path(cfg.get("skills_dir") or default_skills_dir()), "progress_card")
+                target = (module, profile) if module else None
+                if module is None:
+                    print("提示：compile-enterprise-knowledge 缺少 scripts/progress_card.py，这次不写进度卡。", flush=True)
+        except (OSError, ValueError):
+            target = None
+        _progress_cache[key] = target
+    return _progress_cache[key]
+
+
+def write_progress(work_root: Path, tasks: dict[str, dict[str, str]], pid: str) -> None:
+    """ADR-0004 progress card: the dashboard's only view of builds on this computer. Never blocks the build."""
+    if DRY_RUN:
+        return
+    try:
+        target = _progress_target(work_root)
+        if not target:
+            return
+        module, profile = target
+        row = tasks.get(pid) or {}
+        record = ""
+        if profile.project_archive_root and _folder_ok(row.get("项目文件夹", "")):
+            record = str(Path(profile.project_archive_root) / row["项目文件夹"] / RECORD_DIR)
+        module.write_card(profile.progress_root, pid, {
+            "company": row.get("公司名", ""), "owner": row.get("负责人", ""),
+            "group": profile.group or (Path(profile.shared_vault_root).name if profile.shared_vault_root else ""),
+            "raw_dir": row.get("原始资料", ""), "record": record, "vault_root": profile.shared_vault_root,
+            "mode": row.get("模式", ""), "batch": row.get("批次", ""), "status": row.get("状态", ""),
+            "stage": row.get("阶段", ""), "note": row.get("最近说明", ""), "need_human": row.get("需人处理", ""),
+            "problem": row.get("问题类别", ""), "skipped": row.get("跳过", "") == "是",
+        })
+    except Exception as exc:  # noqa: BLE001 - a dashboard side channel must not break the build
+        print(f"提示：写进度卡失败（{exc}），不影响建库。", flush=True)
 
 
 def _local_drive(drive: str) -> bool:
@@ -311,6 +359,98 @@ def default_skills_dir() -> Path:
 
 
 # ---------- 路径、缓存校验与阶段检测 ----------
+
+def _compile_module(skills_dir: Path, name: str):
+    """Load one script of compile-enterprise-knowledge (claim_id / progress_card) by path."""
+    import importlib.util
+    path = Path(skills_dir) / "compile-enterprise-knowledge" / "scripts" / f"{name}.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(f"cek_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    return module
+
+
+def company_from_folder(name: str) -> str:
+    """示例甲客户提供知识库 -> 示例甲; 65.示例乙科技有限公司 -> 示例乙科技有限公司."""
+    key = FOLDER_PREFIX.sub("", (name or "").strip())
+    changed = True
+    while changed:
+        changed = False
+        for suffix in FOLDER_SUFFIXES:
+            if len(key) > len(suffix) and key.upper().endswith(suffix.upper()):
+                key = key[: -len(suffix)].rstrip(" _-－—")
+                changed = True
+    return key.strip() or name
+
+
+class IdClaimer:
+    """ADR-0004: with a 发号机 configured, every new project takes a company-wide number at init.
+
+    The number lands in <项目档案目录>\\<项目文件夹>\\02_初筛记录\\项目卡.json; a later import of the same
+    raw folder (this workspace's task list, or the card on the share) reuses it instead of claiming again.
+    """
+
+    def __init__(self, skills_dir: Path, profile: StorageProfile) -> None:
+        self.root = Path(profile.claim_root) if profile.claim_root else None
+        self.runs_root = Path(profile.project_archive_root) if profile.project_archive_root else None
+        self.group = profile.group or (Path(profile.shared_vault_root).name if profile.shared_vault_root else "")
+        self.progress_root = profile.progress_root
+        self.vault_root = Path(profile.shared_vault_root) if profile.shared_vault_root else None
+        self.module = None
+        if self.root:
+            self.module = _compile_module(skills_dir, "claim_id")
+            if self.module is None:
+                raise SystemExit("配置了发号机，但 compile-enterprise-knowledge 太旧，缺少 scripts/claim_id.py，请先更新。")
+            if not self.runs_root:
+                raise SystemExit("领号要把项目卡写进 SEO-Runs 的初筛记录，请先配置项目档案目录（--runs-root）。")
+
+    @property
+    def on(self) -> bool:
+        return self.root is not None
+
+    def locate(self, tasks: dict[str, dict[str, str]], raw_dir: str, company: str, folder: str) -> tuple[str, str]:
+        """Phase 1, claims nothing: (ID this workspace already gave the raw folder or "", project folder).
+        Raises ValueError for a problem a person must fix."""
+        raw_key = os.path.normcase(os.path.abspath(raw_dir))
+        for pid, row in tasks.items():
+            if os.path.normcase(os.path.abspath(row.get("原始资料") or "")) == raw_key:
+                return pid, row.get("项目文件夹") or folder
+        if not _folder_ok(folder):
+            folder, hits = match_project_folder(self.runs_root, company, raw_dir)
+            if hits:
+                raise ValueError(f"{company}：项目档案目录 {self.runs_root} 下有多个候选文件夹（{'、'.join(hits)}），"
+                                 "请在导入清单的「项目文件夹」列写明一个再导入，避免同一个客户领两个号")
+        return "", folder
+
+    def take(self, hint: str, raw_dir: str, company: str, folder: str, owner: str = "",
+             website: str = "") -> tuple[str, str]:
+        """Phase 2, only after every project passed locate(): reuse the card's number or claim one."""
+        record = self.runs_root / folder / RECORD_DIR
+        try:
+            got = self.module.claim_for_project(self.root, record, company=company, group=self.group, owner=owner,
+                                                website=website, raw_dirs=[raw_dir], wanted=hint,
+                                                progress_root=self.progress_root, vault_root=self.vault_root)
+        except self.module.ClaimError as exc:
+            raise SystemExit(f"{exc}。领不到号就不开工：请确认已连上共享盘后重跑 init。") from exc
+        note = got["note"]
+        if got["reused"] and hint and hint != got["project_id"]:
+            note = f"{company} 的项目卡上已经是 {got['project_id']}，不用清单里的 {hint}"
+        return got["project_id"], note
+
+
+# Folders under a raw root that are never a client when every folder counts as a project (发号机 on).
+NOT_A_CLIENT = re.compile(r"^(?:[._~]|\$|新建文件夹)")
+
+
+def _empty_dir(folder: Path) -> bool:
+    try:
+        with os.scandir(folder) as it:
+            return not any(True for _ in it)
+    except OSError:
+        return True
+
 
 def check_pid(pid: str) -> str:
     if not SAFE_PID.match(pid or ""):
@@ -673,6 +813,7 @@ def run_agent(cfg: dict[str, Any], pid: str, row: dict[str, str], label: str, pr
         BATCH_KB_VAULT_ROOT=staged_root,
         BATCH_KB_RESULT_FILE=str(result_file),
         BATCH_KB_LABEL=label,
+        KB_PROGRESS_BY="batch-kb",  # explicit, in case a custom agent_cmd does not pass the parent's environment on
     )
     t0 = time.monotonic()
     started = datetime.now().isoformat(timespec="seconds")
@@ -806,8 +947,7 @@ def plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, Path]) ->
     mode = row.get("模式") or "极速版"
     mode_note = (
         "本项目计划走【极速版】（apply-plan 时会加 --express）：全量提取画册/PPT 与捞回的 D 类，仅跳过阶段3看图核对；阶段4照常自动消化待办，只是不生成双网页。"
-        if mode == "极速版" else
-        "本项目计划走【极简版】（--fast）。" if mode == "极简版" else "本项目计划走【完整版】。"
+        if mode == "极速版" else "本项目计划走【完整版】。"
     )
     has_site = bool(_normalize_website_url(row.get("官网", "")))
     website_step = (
@@ -857,8 +997,6 @@ def screen_plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, An
 def mode_flag_for(mode: str) -> str:
     if mode == "极速版":
         return " --express"
-    if mode == "极简版":
-        return " --fast"
     return ""
 
 
@@ -1032,6 +1170,18 @@ def cmd_init(args: argparse.Namespace) -> int:
         save_storage_profile(profile_path, profile)
     elif not profile_path.is_file():
         save_storage_profile(profile_path, profile)
+    _progress_cache.pop(str(work.resolve()), None)
+    claim_arg = (getattr(args, "claim_root", "") or "").strip()
+    progress_arg = (getattr(args, "progress_root", "") or "").strip()
+    if claim_arg or progress_arg or (group and not profile.group):
+        if claim_arg:
+            profile.claim_root = to_shared_unc(claim_arg, profile, "发号机目录")
+        if progress_arg:
+            profile.progress_root = to_shared_unc(progress_arg, profile, "进度卡目录")
+        if group:
+            profile.group = group
+        save_storage_profile(profile_path, profile)
+    claimer = IdClaimer(skills_dir, profile)
 
     cfg_path = work / CONFIG_NAME
     if not cfg_path.is_file():
@@ -1074,6 +1224,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     kept_published: list[str] = []
     ignored: list[str] = []
     problems: list[str] = []
+    claim_notes: list[str] = []
+    pending: list[tuple[str, str, dict[str, str]]] = []
     new_fps: list[tuple[str, str]] = []
 
     def same_place(a: str, b: str) -> bool:
@@ -1126,28 +1278,66 @@ def cmd_init(args: argparse.Namespace) -> int:
                 pid = (row.get("项目ID") or row.get("project_id") or "").strip()
                 company = (row.get("公司名") or row.get("company") or "").strip()
                 raw_dir = (row.get("原始资料") or row.get("raw_dir") or "").strip()
-                if not pid or not raw_dir:
+                if not raw_dir or (not pid and not claimer.on):
                     continue
-                register(pid, str(Path(raw_dir).resolve()) if Path(raw_dir).exists() else raw_dir, {
-                    "公司名": company or pid,
+                raw_dir = str(Path(raw_dir).resolve()) if Path(raw_dir).exists() else raw_dir
+                fields = {
+                    "公司名": company or pid or company_from_folder(Path(raw_dir).name),
                     "官网": (row.get("官网") or row.get("website") or "").strip(),
                     "负责人": (row.get("负责人") or row.get("owner") or "").strip(),
                     "模式": (row.get("模式") or row.get("mode") or "极速版").strip() or "极速版",
                     "跳过": (row.get("跳过") or "否").strip() or "否",
                     "项目文件夹": (row.get("项目文件夹") or row.get("project_folder") or "").strip(),
-                })
+                }
+                if claimer.on:
+                    pending.append((pid, raw_dir, fields))
+                    continue
+                register(pid, raw_dir, fields)
     elif args.raw_root:
         raw = Path(args.raw_root).resolve()
         if not raw.is_dir():
             raise SystemExit(f"原始资料根目录不存在：{raw}")
         for folder in sorted(p for p in raw.iterdir() if p.is_dir()):
             m = PROJECT_DIR.match(folder.name)
+            if claimer.on:  # every client folder counts; the number comes from the 发号机
+                if NOT_A_CLIENT.match(folder.name) or _empty_dir(folder):
+                    ignored.append(folder.name)
+                    continue
+                company = m.group(2).strip() if m else company_from_folder(folder.name)
+                pending.append((m.group(1) if m else "", str(folder), {"公司名": company, "模式": "极速版", "项目文件夹": ""}))
+                continue
             if not m:
                 ignored.append(folder.name)
                 continue
             register(m.group(1), str(folder), {"公司名": m.group(2).strip(), "模式": "极速版"})
     else:
         raise SystemExit("init 需要指定 --raw-root 或 --csv。")
+
+    if pending:
+        # Two phases: check every project first, claim numbers only when nothing stops the import,
+        # so a problem with one folder never spends numbers or writes cards for the others.
+        located = []
+        folder_owner: dict[str, str] = {}
+        for hint, raw_dir, fields in pending:
+            try:
+                known, fields["项目文件夹"] = claimer.locate(tasks, raw_dir, fields["公司名"], fields["项目文件夹"])
+            except ValueError as exc:
+                problems.append(str(exc))
+                continue
+            key = fields["项目文件夹"].casefold()
+            if key in folder_owner and folder_owner[key] != raw_dir:
+                problems.append(f"{folder_owner[key]} 和 {raw_dir} 对上了同一个项目文件夹「{fields['项目文件夹']}」，"
+                                "请在导入清单的「项目文件夹」列分开写，避免两份资料共用一个号")
+                continue
+            folder_owner[key] = raw_dir
+            located.append((known, hint, raw_dir, fields))
+        if not problems:
+            for known, hint, raw_dir, fields in located:
+                pid, note = (known, "") if known else claimer.take(
+                    hint, raw_dir, fields["公司名"], fields["项目文件夹"], fields.get("负责人", ""), fields.get("官网", ""))
+                if note:
+                    claim_notes.append(note)
+                register(pid, raw_dir, fields)
 
     if problems:
         raise SystemExit("导入停止，任务清单没有改动：\n- " + "\n- ".join(problems)
@@ -1174,8 +1364,16 @@ def cmd_init(args: argparse.Namespace) -> int:
           f"续跑旧批次请加 --batch <批次编号>。")
     if kept_published:
         print(f"以下项目已发布到共享盘且原始资料未变，不纳入本批：{'、'.join(kept_published[:20])}")
-    if ignored:
+    if ignored and claimer.on:
+        print(f"已跳过不像客户的文件夹（. _ ~ 开头、新建文件夹或空文件夹；如需纳入请用 --csv 导入）：{'、'.join(ignored[:15])}")
+    elif ignored:
         print(f"已跳过非「P-001_公司名」格式的文件夹（如需纳入请用 --csv 导入）：{'、'.join(ignored[:15])}")
+    if claimer.on:
+        print(f"项目号来自发号机 {claimer.root}（全公司唯一，给了就不改）。")
+        for note in claim_notes:
+            print(f"- {note}")
+    for pid in in_batch:
+        write_progress(work, tasks, pid)
     return 0
 
 
@@ -1711,6 +1909,7 @@ def _resolve_build_approvals(work: Path, cfg: dict[str, Any], tasks: dict[str, d
                 "d_decisions": spec.get("d_decisions") or [],
                 "website_action": str(spec.get("website_action") or ""),
                 "website_url": _normalize_website_url(str(spec.get("website_url") or "")),
+                "website_max_pages": int(spec.get("website_max_pages") or 0),
             }
         return resolved
 
@@ -1755,6 +1954,7 @@ def _apply_confirmed_website(
     if not action:
         return
     confirmed_url = "" if action == "skip" else _normalize_website_url(spec.get("website_url") or "")
+    max_pages = int(spec.get("website_max_pages") or 0)
     if tasks[pid].get("官网", "") != confirmed_url:
         update_task(work, tasks, pid, 官网=confirmed_url)
     cfg_file = p["run"] / "kb-config.json"
@@ -1763,6 +1963,10 @@ def _apply_confirmed_website(
             kb_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
             if isinstance(kb_cfg, dict):
                 kb_cfg["websites"] = [{"url": confirmed_url, "role": "primary"}] if confirmed_url else []
+                if confirmed_url and max_pages > 0:
+                    kb_cfg["website_max_pages"] = max_pages
+                elif not confirmed_url:
+                    kb_cfg.pop("website_max_pages", None)
                 cfg_file.write_text(json.dumps(kb_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         except (OSError, json.JSONDecodeError):
             pass
@@ -1867,6 +2071,9 @@ def _host_prepare_build(
                 sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "fetch_website.py")),
                 "--out", str(p["run"]), "--config", str(run_cfg),
             ]
+            max_pages = int(kb_cfg.get("website_max_pages") or spec.get("website_max_pages") or 0)
+            if max_pages > 0:
+                fetch_cmd += ["--max-pages", str(max_pages)]
             if vault and vault.is_dir():
                 fetch_cmd += ["--vault", str(vault)]
             ok, detail = _run_host_step(fetch_cmd, timeout=timeout)
@@ -2082,6 +2289,28 @@ def _check_vault_links(cfg: dict[str, Any], vault: Path) -> tuple[int, int]:
     return int(data.get("broken", 0)), int(data.get("wiki_broken", 0))
 
 
+def _website_limit_note(p: dict[str, Any], vault: Path | None, rel_rec: dict[str, Any]) -> str:
+    candidates = [p["run"] / BUILD_DIR / "website" / "fetch-report.json"]
+    if vault:
+        candidates.append(vault / "05_数据与审核" / "50_运行记录" / "状态" / "website" / "fetch-report.json")
+    shared_v = str(rel_rec.get("shared_vault") or "").strip()
+    if shared_v:
+        candidates.append(Path(shared_v) / "05_数据与审核" / "50_运行记录" / "状态" / "website" / "fetch-report.json")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        crawl = data.get("last_crawl", data) if isinstance(data, dict) else {}
+        if isinstance(crawl, dict) and crawl.get("hit_page_limit"):
+            max_p = int(crawl.get("max_pages") or 150)
+            rem_u = int(crawl.get("remaining_urls") or 0)
+            return f"⚠ 官网满 {max_p} 页上限（另有约 {rem_u} 个站内链接未抓，可调大上限重抓）"
+    return ""
+
+
 def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
     work = Path(cfg["work_root"])
     reports = work / "reports"
@@ -2132,7 +2361,7 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
         v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
         build_mode = (
             rel_rec.get("build_mode")
-            or ("极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版"))
+            or ("极速版" if v_cfg.get("express_mode") else "完整版")
         )
 
         gov_sum_path = p["run"] / BUILD_DIR / "governance-summary.json"
@@ -2164,7 +2393,7 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
             "累计分钟": mins,
             "实测Token": toks or "-",
             "问题类别": row.get("问题类别", ""),
-            "说明": row.get("需人处理") or row.get("最近说明") or "",
+            "说明": "；".join(x for x in (row.get("需人处理") or row.get("最近说明") or "", _website_limit_note(p, vault, rel_rec)) if x),
         })
         sel_rows.append({
             "项目ID": pid,
@@ -2193,13 +2422,22 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
     published_cnt = sum(1 for r in rows if r["结果判断"].startswith("✅"))
     local_ready_cnt = sum(1 for r in rows if r["结果判断"].startswith(("🟢", "🟡")))
     failed_cnt = sum(1 for r in rows if r["结果判断"].startswith("🔴"))
+    site_limit_pids = [f"{r['项目ID']}（{r['公司名']}）" for r in rows if "官网满 " in r["说明"]]
     lines = [
         f"# 批量建库与发布报告（{now()}）", "",
         f"- 项目总数：**{len(rows)}**；✅ 成功并已发布共享：**{published_cnt}**；"
         f"🟡 已建库在本地（未发布）：**{local_ready_cnt}**；🔴 失败/需处理：**{failed_cnt}**",
         f"- 累计记录耗时：**{round(sum(r['累计分钟'] for r in rows), 1)}** 分钟。", "",
-        "如需补发未上共享盘的本地达标库：在 `publish-selection.csv` 的「发布」列填 `是`，或运行 `release --projects P-001,P-002`。", "",
     ]
+    if site_limit_pids:
+        lines.extend([
+            f"> ⚠️ **以下项目官网触达抓取页数上限**：{'、'.join(site_limit_pids)}。"
+            "如产品页未抓全，可直接告诉 AI「把该项目的官网抓取上限调到 300 页重抓官网并更新知识库」。",
+            "",
+        ])
+    lines.extend([
+        "如需补发未上共享盘的本地达标库：在 `publish-selection.csv` 的「发布」列填 `是`，或运行 `release --projects P-001,P-002`。", "",
+    ])
     if rows:
         lines += ["| " + " | ".join(rows[0]) + " |", "|" + " --- |" * len(rows[0])]
         lines += ["| " + " | ".join(str(r[k]).replace("|", "/") for k in rows[0]) + " |" for r in rows]
@@ -2500,7 +2738,7 @@ def _release_one(
 
         v_cfg_path = target_vault / "05_数据与审核/70_构建状态/kb-config.json"
         v_cfg = json.loads(v_cfg_path.read_text(encoding="utf-8")) if v_cfg_path.is_file() else {}
-        build_mode = "极速版" if v_cfg.get("express_mode") else ("极简版" if v_cfg.get("fast_mvp") else "完整版")
+        build_mode = "极速版" if v_cfg.get("express_mode") else "完整版"
 
         rec = {
             "schema": "release-receipt.v1",
@@ -2653,6 +2891,8 @@ def cmd_status(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
 
 
 def main(argv: list[str] | None = None) -> int:
+    # batch-kb writes the progress cards itself; compile scripts it starts (directly or via the agent) skip theirs.
+    os.environ["KB_PROGRESS_BY"] = "batch-kb"
     global DRY_RUN
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -2672,6 +2912,8 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--group", default="", help="知识库分组名（如 九组），配合 原始资料 同盘自动拼出 <共享盘>\\知识库\\<分组名>")
     p_init.add_argument("--runs-root", default="", help=f"项目档案目录（不填则优先用同盘 SEO-Runs，否则 {DEFAULT_RUNS_ROOT}）")
     p_init.add_argument("--drive-map", action="append", default=[], help="盘符映射，如 K:=\\\\fileserver\\kb-share（可重复）")
+    p_init.add_argument("--claim-root", default="", help="发号机目录（ADR-0004，如 \\\\server\\share\\_发号机）；设了就自动领全公司唯一项目号")
+    p_init.add_argument("--progress-root", default="", help="本组进度卡目录（ADR-0004，如 \\\\server\\share\\九组\\_进度）")
 
     for name, text in (
         ("doctor", "检查本机环境与空间"),
