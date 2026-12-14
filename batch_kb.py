@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -1048,7 +1049,17 @@ def build_prompt(
         )
     else:
         head += "先运行 kb_next.py status 从磁盘接上进度，再继续推进直到发布到上面的本地知识库根目录。\n"
-    return head + (
+    express_guard = (
+        "【极速版红线】本项目为极速版，严禁调用 `governance_state.py cus-export`、`cus-sent`、`review --webpage-json`，"
+        "严禁生成任何客户确认页或内部审核页 HTML，所有 CUS 事项保持「待汇总」。\n"
+        "【极速版阶段 4】照常按 compile-enterprise-knowledge SKILL.md「处理这个项目的待办」①–⑨ 把已发现、能处理的 MAT/ANM 全部处理掉"
+        "（包括 ⑥「规则删得多的资料」heavy_removal：对照《内容清理记录》核查，删得对就 collect 关闭，误删就放行重跑），"
+        "只是不生成两份网页；真处理不了的留在台账里，照常往下建库和发布，不要停下来问人。"
+        "处理完先运行 `governance_state.py review` 生成极简清单，再运行 `kb_next.py mark-stage4`。\n"
+        if mode == "极速版" else ""
+    )
+    return head + express_guard + (
+        "【配置红线】严禁在 `kb-config.json` 中自行添加 `package_read_only: true`（会跳过原件快捷方式导致本地文档缺失「打开原件」链接）。\n"
         "若阶段 2 状态提示 `ai_missing`（例如无 Reducto Key 时画册/PPT 由 AI 自己处理），请直接查看已导出到本机运行目录的图片并运行 `ai_read.py collect`，再重跑 `run_pipeline.py --images all`。\n"
         "目标是本地发布完成（kb_next.py status 显示 done）。如上下文接近上限，请在阶段边界停下并回 continue，脚本会自动续跑下一轮。\n"
         + UNATTENDED
@@ -1662,8 +1673,14 @@ def review_shared_record(cfg, pid, row, p):
         execute(screen + ["brief", *record_args, "--out", str(brief)])
         p["run"].mkdir(parents=True, exist_ok=True)
         if not config.exists():
-            config.write_text(json.dumps({"project_id": pid, "company": row["公司名"],
-                "website": row.get("官网", ""), "owner": row["负责人"]}, ensure_ascii=False), encoding="utf-8")
+            init_cfg: dict[str, Any] = {
+                "project_id": pid,
+                "company": row["公司名"],
+                "website": row.get("官网", ""),
+                "owner": row["负责人"],
+            }
+            _ensure_own_identity(init_cfg)
+            config.write_text(json.dumps(init_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         execute(kb + ["plan", "--package", str(p["package"]), "--out", str(p["run"]), "--config", str(config), "--json"])
         d_file = build / "d-decisions.jsonl"
         d_file.unlink(missing_ok=True)
@@ -1960,6 +1977,43 @@ def _approved_d_file(p: dict[str, Path], spec: dict[str, Any]) -> Path | None:
     return d_file if d_file.is_file() else None
 
 
+def _extract_root_domain(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").strip().lower().removeprefix("www.")
+    return host if "." in host else ""
+
+
+def _ensure_own_identity(kb_cfg: dict[str, Any]) -> None:
+    """Populate own_terms and own_domains from company and website(s) so own contacts are never stripped."""
+    own_terms = kb_cfg.setdefault("own_terms", [])
+    if not isinstance(own_terms, list):
+        own_terms = kb_cfg["own_terms"] = []
+    company = str(kb_cfg.get("company") or "").strip()
+    if company and company.casefold() not in {str(t).strip().casefold() for t in own_terms if str(t).strip()}:
+        own_terms.append(company)
+
+    own_domains = kb_cfg.setdefault("own_domains", [])
+    if not isinstance(own_domains, list):
+        own_domains = kb_cfg["own_domains"] = []
+    existing = {str(d).strip().casefold().removeprefix("www.") for d in own_domains if str(d).strip()}
+    urls: list[str] = []
+    if isinstance(kb_cfg.get("website"), str) and kb_cfg["website"].strip():
+        urls.append(kb_cfg["website"])
+    for entry in kb_cfg.get("websites") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip():
+            urls.append(entry["url"])
+        elif isinstance(entry, str) and entry.strip():
+            urls.append(entry)
+    for url in urls:
+        host = _extract_root_domain(url)
+        if host and host not in existing:
+            own_domains.append(host)
+            existing.add(host)
+
+
 def _apply_confirmed_website(
     work: Path,
     tasks: dict[str, dict[str, str]],
@@ -1980,11 +2034,13 @@ def _apply_confirmed_website(
         try:
             kb_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
             if isinstance(kb_cfg, dict):
+                kb_cfg["website"] = confirmed_url
                 kb_cfg["websites"] = [{"url": confirmed_url, "role": "primary"}] if confirmed_url else []
                 if confirmed_url and max_pages > 0:
                     kb_cfg["website_max_pages"] = max_pages
                 elif not confirmed_url:
                     kb_cfg.pop("website_max_pages", None)
+                _ensure_own_identity(kb_cfg)
                 cfg_file.write_text(json.dumps(kb_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         except (OSError, json.JSONDecodeError):
             pass
@@ -2020,6 +2076,7 @@ def _restore_run_info_package(p: dict[str, Any], vault: Path | None) -> None:
     real_str = str(p["package"])
     candidates = [p["run"] / BUILD_DIR / "run-info.json"]
     if vault is not None:
+        candidates.append(vault / "05_数据与审核" / "70_构建状态" / "run-info.json")
         candidates.append(vault / "05_数据与审核" / "50_运行记录" / "状态" / "run-info.json")
     for info_path in candidates:
         if not info_path.is_file():
@@ -2216,7 +2273,9 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
                 return
             before = kb_stage(cfg, pid, package_override=pkg_override)
             if before["stage"] == "done":
-                _restore_run_info_package(p, staged_vault_of(cfg, pid))
+                staged_v = staged_vault_of(cfg, pid)
+                _restore_run_info_package(p, staged_v)
+                _host_repair_missing_originals(cfg, pid, p, staged_v)
                 update_task(work, tasks, pid, 状态="已建库(本地)", 阶段="已建库(本地)", 问题类别="", 需人处理="")
                 return
             first = before["stage"] in ("stage1_plan", "not_started")
@@ -2232,7 +2291,9 @@ def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, di
             update_task(work, tasks, pid, 阶段=STAGE_CN.get(after["stage"], after["stage"]),
                         最近说明=res["summary"], 需人处理=res["human_action"])
             if after["stage"] == "done":
-                _restore_run_info_package(p, staged_vault_of(cfg, pid))
+                staged_v = staged_vault_of(cfg, pid)
+                _restore_run_info_package(p, staged_v)
+                _host_repair_missing_originals(cfg, pid, p, staged_v)
                 update_task(work, tasks, pid, 状态="已建库(本地)", 问题类别="", 需人处理="")
                 log(f"{pid} 本地建库完成。")
                 return
@@ -2299,12 +2360,179 @@ def _read_metrics(metrics_path: Path) -> tuple[float, int]:
     return round(sec / 60.0, 1), toks
 
 
-def _check_vault_links(cfg: dict[str, Any], vault: Path) -> tuple[int, int]:
+def _host_repair_missing_originals(cfg: dict[str, Any], pid: str, p: dict[str, Any], vault: Path | None) -> None:
+    """For shared screen-record builds, repair missing [打开原件] links on the host where UNC is writable."""
+    if not p.get("record") or vault is None or not vault.is_dir() or DRY_RUN:
+        return
+    _, _, missing_originals = _check_vault_links_detail(cfg, vault)
+    run_cfg = p["run"] / "kb-config.json"
+    cfg_data = {}
+    if run_cfg.is_file():
+        try:
+            cfg_data = json.loads(run_cfg.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cfg_data = {}
+    read_only_set = bool(isinstance(cfg_data, dict) and cfg_data.get("package_read_only"))
+    if missing_originals <= 0 and not read_only_set:
+        return
+    if isinstance(cfg_data, dict):
+        if cfg_data.pop("package_read_only", None) is not None:
+            run_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        build_cfg = p["run"] / BUILD_DIR / "kb-config.json"
+        if build_cfg.is_file():
+            try:
+                bc = json.loads(build_cfg.read_text(encoding="utf-8"))
+                if isinstance(bc, dict) and bc.pop("package_read_only", None) is not None:
+                    build_cfg.write_text(json.dumps(bc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            except (OSError, json.JSONDecodeError):
+                pass
+    log(f"{pid} 检测到本地净化原文缺失 {missing_originals} 处[打开原件]链接，正在宿主机补建共享盘别名并重渲染…")
+    timeout = int(cfg.get("round_timeout_minutes", 180)) * 60
+    pipe_cmd = [
+        sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "run_pipeline.py")),
+        "--package", str(p["package"]), "--out", str(p["run"]), "--config", str(run_cfg),
+        "--vault", str(vault), "--images", "all",
+    ]
+    ok, detail = _run_host_step(pipe_cmd, timeout=timeout)
+    if not ok:
+        log(f"!! {pid} 宿主机补建原件链接重跑流水线失败：{detail}")
+        return
+    ver_cmd = [
+        sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "verify_kb.py")),
+        "--package", str(p["package"]), "--text-dir", str(p["run"] / BUILD_DIR / "text-units"),
+        "--out", str(p["run"]), "--config", str(run_cfg),
+    ]
+    ok, detail = _run_host_step(ver_cmd, timeout=timeout)
+    if not ok:
+        log(f"!! {pid} 宿主机补建原件链接校验失败：{detail}")
+        return
+    pub_cmd = [
+        sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "publish_vault.py")),
+        "--out", str(p["run"]), "--vault", str(vault),
+    ]
+    ok, detail = _run_host_step(pub_cmd, timeout=timeout)
+    if not ok:
+        log(f"!! {pid} 宿主机补建原件链接发布到本地库失败：{detail}")
+
+
+def _check_vault_links_detail(cfg: dict[str, Any], vault: Path) -> tuple[int, int, int]:
     cmd = [sys.executable, str(skill_script(cfg, "compile-enterprise-knowledge", "kb_relink.py")), "--vault", str(vault), "--check"]
     data, _ = run_json(cmd)
     if not data:
+        return -1, -1, -1
+    return int(data.get("broken", 0)), int(data.get("wiki_broken", 0)), int(data.get("missing_originals", 0))
+
+
+def _check_vault_links(cfg: dict[str, Any], vault: Path) -> tuple[int, int]:
+    broken, wiki_broken, missing_originals = _check_vault_links_detail(cfg, vault)
+    if broken < 0:
         return -1, -1
-    return int(data.get("broken", 0)), int(data.get("wiki_broken", 0))
+    return broken + max(missing_originals, 0), wiki_broken
+
+
+def _read_governance_counts(vault: Path | None, run_dir: Path, rel_rec: dict[str, Any] | None = None) -> dict[str, int]:
+    """Read open CUS/MAT/ANM counts from vault state (preferred, survives cleanup) or run build dir."""
+    candidates: list[Path] = []
+    if vault:
+        candidates.append(vault / "05_数据与审核" / "70_构建状态" / "governance-state.json")
+    shared_v = str((rel_rec or {}).get("shared_vault") or "").strip()
+    if shared_v:
+        candidates.append(Path(shared_v) / "05_数据与审核" / "70_构建状态" / "governance-state.json")
+    candidates.append(run_dir / BUILD_DIR / "governance-state.json")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        items = state.get("items") if isinstance(state, dict) else None
+        if isinstance(items, dict):
+            counts = {"CUS": 0, "MAT": 0, "ANM": 0}
+            for item in items.values():
+                if not isinstance(item, dict):
+                    continue
+                ledger = item.get("ledger")
+                status = item.get("status", "")
+                if ledger == "CUS" and status not in {"closed", "answered"}:
+                    counts["CUS"] += 1
+                elif ledger in {"MAT", "ANM"} and status not in {"closed", "risk_retained", "escalated_cus"}:
+                    counts[ledger] += 1
+            return counts
+    gov_candidates: list[Path] = []
+    if vault:
+        gov_candidates.append(vault / "05_数据与审核" / "70_构建状态" / "governance.json")
+    if shared_v:
+        gov_candidates.append(Path(shared_v) / "05_数据与审核" / "70_构建状态" / "governance.json")
+    gov_candidates.append(run_dir / BUILD_DIR / "governance.json")
+    for path in gov_candidates:
+        if not path.is_file():
+            continue
+        try:
+            gov = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(gov, dict):
+            return {k: len(gov.get(k) or []) for k in ("CUS", "MAT", "ANM")}
+    return {"CUS": 0, "MAT": 0, "ANM": 0}
+
+
+def _check_release_hygiene(vault: Path, v_cfg: dict[str, Any]) -> list[str]:
+    """Verify express-mode confirmation-page rules before release.
+
+    Leftover internal MAT/ANM items do NOT block release: Stage 4 digests everything it can,
+    what it cannot settle stays in the ledger and is counted in the batch report.
+    """
+    problems: list[str] = []
+    express = bool(v_cfg.get("express_mode"))
+    confirm_dir = vault / "05_数据与审核" / "10_确认网页与反馈"
+    if express and confirm_dir.is_dir():
+        htmls = sorted(p.relative_to(vault).as_posix() for p in confirm_dir.rglob("*.html"))
+        if htmls:
+            problems.append(f"极速版不允许包含确认网页 HTML（发现 {len(htmls)} 份：{', '.join(htmls[:3])}）")
+    state_path = vault / "05_数据与审核" / "70_构建状态" / "governance-state.json"
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            state = {}
+        items = state.get("items") if isinstance(state, dict) else None
+        if isinstance(items, dict):
+            if express:
+                exported_cus = sorted(
+                    iid for iid, item in items.items()
+                    if isinstance(item, dict) and item.get("ledger") == "CUS"
+                    and item.get("status") in {"exported", "sent"}
+                )
+                if exported_cus:
+                    problems.append(
+                        f"极速版不允许将 CUS 标为已导出/已发送（发现 {len(exported_cus)} 条：{', '.join(exported_cus[:5])}）"
+                    )
+    return problems
+
+
+def _update_vault_project_path(cfg: dict[str, Any], target_vault: Path, canonical_vault: str) -> None:
+    """Update 01_工作台/10_项目基础信息.md Obsidian项目路径 to the released shared path and refresh receipt hash."""
+    info_path = target_vault / "01_工作台" / "10_项目基础信息.md"
+    if not info_path.is_file():
+        return
+    text = info_path.read_text(encoding="utf-8")
+    updated = re.sub(
+        r"(?m)^- Obsidian项目路径[:：].*$",
+        lambda _: f"- Obsidian项目路径：{canonical_vault}",
+        text,
+    )
+    if updated == text:
+        return
+    info_path.write_text(updated, encoding="utf-8", newline="\n")
+    scripts_dir = Path(cfg["skills_dir"]) / "compile-enterprise-knowledge" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from kb_relink import keep_receipt  # type: ignore
+        keep_receipt(target_vault, [], False)
+    except Exception:
+        pass
 
 
 def _website_limit_note(p: dict[str, Any], vault: Path | None, rel_rec: dict[str, Any]) -> str:
@@ -2382,8 +2610,7 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
             or ("极速版" if v_cfg.get("express_mode") else "完整版")
         )
 
-        gov_sum_path = p["run"] / BUILD_DIR / "governance-summary.json"
-        gov = json.loads(gov_sum_path.read_text(encoding="utf-8")) if gov_sum_path.is_file() else {}
+        gov = _read_governance_counts(vault, p["run"], rel_rec)
 
         if released:
             readiness = "✅ 已发布共享"
@@ -2408,6 +2635,7 @@ def cmd_report(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, d
             "校验通过": "是" if verified else "否",
             "断链(原件/Wiki)": f"{broken}/{wiki_broken}" if broken >= 0 else "-",
             "待办(CUS/MAT/ANM)": f"{gov.get('CUS', 0)}/{gov.get('MAT', 0)}/{gov.get('ANM', 0)}",
+            "剩几条要人看": gov.get("MAT", 0) + gov.get("ANM", 0),
             "累计分钟": mins,
             "实测Token": toks or "-",
             "问题类别": row.get("问题类别", ""),
@@ -2641,7 +2869,14 @@ def _release_one(
         raise SystemExit(f"{pid} 的校验结果.json 未通过 verified，拒绝发布。")
     broken, wiki_broken = _check_vault_links(cfg, vault)
     if broken != 0 or wiki_broken != 0:
-        raise SystemExit(f"{pid} 本地库仍有断链（原件 {broken} / Wiki {wiki_broken}），请修复后再发布。")
+        raise SystemExit(
+            f"{pid} 本地库链接检查未通过（原件断链/缺链 {broken} / Wiki 断链 {wiki_broken}），请修复后再发布。"
+        )
+    local_cfg_path = vault / "05_数据与审核/70_构建状态/kb-config.json"
+    local_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8")) if local_cfg_path.is_file() else {}
+    hygiene_problems = _check_release_hygiene(vault, local_cfg)
+    if hygiene_problems:
+        raise SystemExit(f"{pid} 发布前质检未通过：" + "；".join(hygiene_problems))
     if record and not package_ok(cfg, pid, use_cache=False):
         raise SystemExit(f"{pid} 的初筛记录 {p['package']} 没通过 check（{_record_problems(p) or '见 初筛说明.md'}），拒绝发布。")
 
@@ -2734,9 +2969,12 @@ def _release_one(
             if rel_proc.returncode != 0:
                 raise SystemExit(f"{pid} 共享库链接修复失败：{rel_proc.stderr or rel_proc.stdout}")
 
+        _update_vault_project_path(cfg, target_vault, to_canonical_path(target_vault, profile))
         sb, sw = _check_vault_links(cfg, target_vault)
         if sb != 0 or sw != 0:
-            raise SystemExit(f"{pid} 发布到共享目录后仍检测到断链（原件 {sb} / Wiki {sw}），请排查后重试。")
+            raise SystemExit(
+                f"{pid} 发布到共享目录后仍检测到链接问题（原件断链/缺链 {sb} / Wiki 断链 {sw}），请排查后重试。"
+            )
 
         # If mapped drive was used during relink while canonical UNC differs (e.g. K: -> \\fileserver\kb-share),
         # normalize file:// URI prefix so every teammate can open originals regardless of drive letter.

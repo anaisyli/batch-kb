@@ -2118,6 +2118,46 @@ class ClaimMachineTests(unittest.TestCase):
             self._init(root, root / "work")
             self.assertEqual(sorted(t["公司名"] for t in batch_kb.load_tasks(root / "work").values()), ["乙公司", "甲公司"])
 
+    def test_release_hygiene_governance_counts_and_project_path_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = root / "P-010_旺实知识库"
+            state_dir = vault / "05_数据与审核" / "70_构建状态"
+            confirm_dir = vault / "05_数据与审核" / "10_确认网页与反馈" / "交付客户"
+            info_path = vault / "01_工作台" / "10_项目基础信息.md"
+            state_dir.mkdir(parents=True)
+            confirm_dir.mkdir(parents=True)
+            info_path.parent.mkdir(parents=True)
+
+            (confirm_dir / "旺实-客户确认页.html").write_text("<html></html>", encoding="utf-8")
+            (state_dir / "governance-state.json").write_text(json.dumps({
+                "items": {
+                    "P-010-CUS-001": {"ledger": "CUS", "status": "exported"},
+                    "P-010-MAT-002": {"ledger": "MAT", "status": "action_needed"},
+                    "P-010-ANM-001": {"ledger": "ANM", "status": "risk_retained"},
+                }
+            }, ensure_ascii=False), encoding="utf-8")
+            info_path.write_text("# 项目基础信息\n- Obsidian项目路径：D:\\KB-Batch\\staged\\P-010_旺实知识库\n", encoding="utf-8")
+
+            problems = batch_kb._check_release_hygiene(vault, {"express_mode": True})
+            self.assertEqual(len(problems), 2)
+            self.assertTrue(any("确认网页 HTML" in p for p in problems))
+            self.assertTrue(any("CUS 标为已导出" in p for p in problems))
+            # Leftover internal items stay in the ledger and never block release.
+            self.assertFalse(any("待内部处理" in p for p in problems))
+            self.assertEqual(batch_kb._check_release_hygiene(vault, {}), [])
+
+            counts = batch_kb._read_governance_counts(vault, root / "deleted_run", {})
+            self.assertEqual(counts, {"CUS": 1, "MAT": 1, "ANM": 0})
+
+            kb_cfg = {"company": "旺实", "website": "https://www.wanshistone.net/"}
+            batch_kb._ensure_own_identity(kb_cfg)
+            self.assertEqual(kb_cfg["own_terms"], ["旺实"])
+            self.assertEqual(kb_cfg["own_domains"], ["wanshistone.net"])
+
+            batch_kb._update_vault_project_path({"skills_dir": str(Path(batch_kb.__file__).resolve().parent.parent)}, vault, r"\\server\share\P-010_旺实知识库")
+            self.assertIn(r"- Obsidian项目路径：\\server\share\P-010_旺实知识库", info_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
