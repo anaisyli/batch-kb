@@ -379,7 +379,7 @@ function initState() {{
       fallback_mineru: !!p.fallback_mineru,
       website_action: hasVerifiedCandidate ? 'use_candidate' : 'skip',
       website_custom: '',
-      website_max_pages: Number(p.website_max_pages || 150),
+      website_max_pages: Number(p.website_max_pages || 0),
       d_choices: dMap
     }};
   }}
@@ -537,9 +537,10 @@ function renderProjects() {{
     const siteLimitSelect = st.website_action !== 'skip'
       ? `<label style="margin-left:8px;">抓取上限：
           <select onchange="setSiteMaxPages('${{p.project_id}}', this.value)">
-            <option value="150" ${{Number(st.website_max_pages) === 150 ? 'selected' : ''}}>默认 150 页</option>
-            <option value="300" ${{Number(st.website_max_pages) === 300 ? 'selected' : ''}}>大站 300 页</option>
-            <option value="500" ${{Number(st.website_max_pages) === 500 ? 'selected' : ''}}>超大站 500 页</option>
+            <option value="0" ${{Number(st.website_max_pages) === 0 ? 'selected' : ''}}>自动（默认 150，大站自动增补至 1000）</option>
+            <option value="150" ${{Number(st.website_max_pages) === 150 ? 'selected' : ''}}>手动上限 150 页</option>
+            <option value="300" ${{Number(st.website_max_pages) === 300 ? 'selected' : ''}}>手动上限 300 页</option>
+            <option value="500" ${{Number(st.website_max_pages) === 500 ? 'selected' : ''}}>手动上限 500 页</option>
           </select>
         </label>`
       : '';
@@ -630,7 +631,7 @@ function setMode(pid, val) {{ state[pid].mode = val; renderKpis(); }}
 function setFallback(pid, val) {{ state[pid].fallback_mineru = !!val; renderProjects(); }}
 function setSiteAction(pid, val) {{ state[pid].website_action = val; renderProjects(); }}
 function setSiteCustom(pid, val) {{ state[pid].website_custom = val; }}
-function setSiteMaxPages(pid, val) {{ state[pid].website_max_pages = Number(val) || 150; }}
+function setSiteMaxPages(pid, val) {{ state[pid].website_max_pages = Number(val) || 0; }}
 function setD(pid, gid, val) {{ state[pid].d_choices[gid] = val; renderProjects(); }}
 
 function applyAllRecommended() {{
@@ -682,7 +683,7 @@ function exportApproval() {{
       fallback_mineru: st.fallback_mineru,
       website_action: st.website_action || 'skip',
       website_url: siteUrl,
-      website_max_pages: st.website_action === 'skip' ? 0 : (Number(st.website_max_pages) || 150),
+      website_max_pages: st.website_action === 'skip' ? 0 : (Number(st.website_max_pages) || 0),
       d_decisions: dFlat
     }};
   }}

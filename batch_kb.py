@@ -2038,7 +2038,7 @@ def _apply_confirmed_website(
                 kb_cfg["websites"] = [{"url": confirmed_url, "role": "primary"}] if confirmed_url else []
                 if confirmed_url and max_pages > 0:
                     kb_cfg["website_max_pages"] = max_pages
-                elif not confirmed_url:
+                else:
                     kb_cfg.pop("website_max_pages", None)
                 _ensure_own_identity(kb_cfg)
                 cfg_file.write_text(json.dumps(kb_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
