@@ -2075,6 +2075,26 @@ class ClaimMachineTests(unittest.TestCase):
             self.assertEqual(sorted(batch_kb.load_tasks(root / "work2")), ["P-012", "P-013"])
             self.assertEqual(len(list((root / "_发号机").glob("*.claim"))), 13)
 
+    def test_progress_cards_without_progress_root_go_next_to_claim_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "原始资料" / "三组" / "示例丙").mkdir(parents=True)
+            (root / "原始资料" / "三组" / "示例丙" / "a.txt").write_text("x", encoding="utf-8")
+            work = root / "work"
+            profile = work / "storage-profile.json"
+            storage_utils.save_storage_profile(profile, storage_utils.StorageProfile(
+                shared_vault_root=str(root / "知识库" / "三组"), project_archive_root=str(root / "SEO-Runs"), group="三组"))
+            rc = batch_kb.main(["init", "--work-root", str(work), "--raw-root", str(root / "原始资料" / "三组"),
+                                "--skills-dir", str(SKILLS_ROOT), "--storage-profile", str(profile),
+                                "--claim-root", str(root / "_发号机")])
+            self.assertEqual(rc, 0)
+            self.assertEqual(storage_utils.load_storage_profile(profile).progress_root, str(root / "_进度" / "三组"))
+            self.assertEqual([p.name.split("__")[0] for p in (root / "_进度" / "三组").glob("*.json")], ["P-001"])
+            # An older workspace whose profile has a 发号机 but no progress_root still writes cards.
+            prof = storage_utils.load_storage_profile(profile)
+            prof.progress_root = ""
+            self.assertEqual(batch_kb.effective_progress_root(prof, SKILLS_ROOT), str(root / "_进度" / "三组"))
+
     def test_init_migrates_fixed_legacy_id_or_refuses_ambiguous_claim(self):
         for occupied in (False, True):
             with self.subTest(occupied=occupied), tempfile.TemporaryDirectory() as tmp:

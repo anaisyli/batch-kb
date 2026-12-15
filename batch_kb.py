@@ -235,18 +235,32 @@ def update_task(work_root: Path, tasks: dict[str, dict[str, str]], pid: str, **f
 _progress_cache: dict[str, Any] = {}
 
 
+def effective_progress_root(profile: StorageProfile, skills_dir: Path | None = None) -> str:
+    """progress_root as configured, else the shared rule of compile's claim_id.default_progress_root
+    (<共享盘>\\_进度\\<组>, next to _发号机): a workspace that claims numbers always writes progress cards."""
+    if profile.progress_root or not profile.claim_root:
+        return profile.progress_root
+    group = profile.group or (Path(profile.shared_vault_root).name if profile.shared_vault_root else "")
+    module = _compile_module(skills_dir or default_skills_dir(), "claim_id")
+    if module is not None and hasattr(module, "default_progress_root"):
+        return module.default_progress_root(profile.claim_root, group)
+    return str(Path(profile.claim_root).parent / "_进度" / (group or "未分组"))
+
+
 def _progress_target(work_root: Path) -> tuple[Any, StorageProfile] | None:
     key = str(Path(work_root).resolve())
-    if key not in _progress_cache:
+    if not _progress_cache.get(key):  # a missing target is looked up again: the profile may have been fixed meanwhile
         target = None
         try:
             cfg = json.loads((Path(work_root) / CONFIG_NAME).read_text(encoding="utf-8"))
             prof_path = cfg.get("storage_profile") or str(Path(work_root) / STORAGE_PROFILE_NAME)
             profile = load_storage_profile(Path(prof_path))
+            skills = Path(cfg.get("skills_dir") or default_skills_dir())
+            profile.progress_root = effective_progress_root(profile, skills)
             if profile.progress_root:
-                module = _compile_module(Path(cfg.get("skills_dir") or default_skills_dir()), "progress_card")
+                module = _compile_module(skills, "progress_card")
                 target = (module, profile) if module else None
-                if module is None:
+                if module is None and key not in _progress_cache:
                     print("提示：compile-enterprise-knowledge 缺少 scripts/progress_card.py，这次不写进度卡。", flush=True)
         except (OSError, ValueError):
             target = None
@@ -1206,6 +1220,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         if group:
             profile.group = group
         save_storage_profile(profile_path, profile)
+    if profile.claim_root and not profile.progress_root:
+        profile.progress_root = effective_progress_root(profile, skills_dir)
+        save_storage_profile(profile_path, profile)
+        print(f"进度卡目录没指定，按发号机同盘规则自动定为：{profile.progress_root}（要换可在 init 加 --progress-root）", flush=True)
     claimer = IdClaimer(skills_dir, profile)
 
     cfg_path = work / CONFIG_NAME
