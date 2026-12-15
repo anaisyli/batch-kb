@@ -28,16 +28,52 @@ E_REASON_CN = {
 }
 
 
+E_NOISE_CODES = {
+    "system_file", "temp_file", "empty_file", "program_file", "program_archive",
+    "empty_archive", "archive_already_extracted", "duplicate_archive",
+    "duplicate_in_source", "unpacked_archive", "embedded_package_archive",
+}
+
+
+def _resolve_e_file(roots: dict[str, str], row: dict[str, str]) -> tuple[str, str]:
+    """Return (file_path, file_uri) for a top-level E-class row when its root is known."""
+    if (row.get("所属压缩包") or "").strip():
+        return "", ""
+    rid = (row.get("根目录") or "").strip()
+    rel = (row.get("相对位置") or "").strip()
+    base = roots.get(rid) or ""
+    if not base or not rel:
+        return "", ""
+    try:
+        fp = Path(base) / Path(rel)
+        return str(fp), fp.as_uri()
+    except Exception:
+        return "", ""
+
+
 def screen_summary(record: Path) -> dict[str, Any] | None:
-    """A/D/E counts, top E reasons, media/OCR breakdown, CUS count, and link to 初筛说明.md."""
+    """A/D/E counts, top E reasons, E-class file list, media/OCR breakdown, CUS count, and links."""
     import csv
     from collections import Counter
 
     csv_path = record / "初筛清单.csv"
     if not csv_path.is_file():
         return None
+    roots: dict[str, str] = {}
+    settings_path = record / "初筛设置.json"
+    if settings_path.is_file():
+        try:
+            raw_roots = (json.loads(settings_path.read_text(encoding="utf-8")) or {}).get("roots") or {}
+            if isinstance(raw_roots, dict):
+                roots = {str(k): str(v) for k, v in raw_roots.items() if v}
+        except Exception:
+            roots = {}
     counts = {"A": 0, "D": 0, "E": 0}
     reasons: Counter[str] = Counter()
+    e_biz: list[dict[str, str]] = []
+    e_noise: list[dict[str, str]] = []
+    e_biz_total = 0
+    e_noise_total = 0
     plain_media = 0
     ocr_images = 0
     with csv_path.open(encoding="utf-8-sig", newline="") as fh:
@@ -47,7 +83,26 @@ def screen_summary(record: Path) -> dict[str, Any] | None:
             if cls in counts:
                 counts[cls] += 1
             if cls == "E":
-                reasons[E_REASON_CN.get(code, code or "未写原因")] += 1
+                label = E_REASON_CN.get(code, code or "未写原因")
+                reasons[label] += 1
+                is_noise = code in E_NOISE_CODES
+                if is_noise:
+                    e_noise_total += 1
+                    bucket, cap = e_noise, 15
+                else:
+                    e_biz_total += 1
+                    bucket, cap = e_biz, 50
+                if len(bucket) < cap:
+                    fpath, furi = _resolve_e_file(roots, row)
+                    rel = (row.get("相对位置") or row.get("文件名") or "").strip()
+                    bucket.append({
+                        "name": (row.get("文件名") or Path(rel).name).strip(),
+                        "relpath": rel,
+                        "reason": label,
+                        "note": (row.get("说明") or "").strip(),
+                        "file_path": fpath,
+                        "file_uri": furi,
+                    })
             elif cls == "A":
                 kind = (row.get("类型") or "").strip()
                 if kind == "image" and (row.get("识别文字") or "").strip() == "是":
@@ -67,10 +122,16 @@ def screen_summary(record: Path) -> dict[str, Any] | None:
     return {
         **counts,
         "top_e": reasons.most_common(3),
+        "e_biz": e_biz,
+        "e_biz_total": e_biz_total,
+        "e_noise": e_noise,
+        "e_noise_total": e_noise_total,
         "plain_media": plain_media,
         "ocr_images": ocr_images,
         "ask_client_count": ask_count,
         "note_uri": note.as_uri() if note.is_file() else "",
+        "csv_uri": csv_path.as_uri(),
+        "csv_path": str(csv_path),
     }
 
 
@@ -505,12 +566,33 @@ function renderProjects() {{
     const cusPart = si && (si.ask_client_count || 0) > 0
       ? ` ｜ 初筛转 CUS 确认 ${{si.ask_client_count}} 项`
       : '';
+    const renderEItems = (list, total) => {{
+      const rows = (list || []).map(it => {{
+        const label = esc(it.relpath || it.name);
+        const act = isDownloadFile(it.name || it.file_path) ? '下载查看' : '打开原件';
+        const link = it.file_uri ? `<a href="${{esc(it.file_uri)}}" target="_blank" title="${{act}}">${{label}}</a>` : label;
+        const cbtn = it.file_path ? `<button type="button" class="copy-btn" data-path="${{esc(it.file_path)}}" onclick="copyPath(this)">复制路径</button>` : '';
+        const note = it.note ? ` — ${{esc(it.note)}}` : '';
+        return `<li><strong>[${{esc(it.reason)}}]</strong> ${{link}}${{cbtn}}${{note}}</li>`;
+      }}).join('');
+      const more = total > (list || []).length ? `<li>…其余 ${{total - (list || []).length}} 份见完整初筛清单.csv</li>` : '';
+      return `<ul>${{rows}}${{more}}</ul>`;
+    }};
+    const eDetailsHtml = si && (si.E || 0) > 0 && ((si.e_biz || []).length || (si.e_noise || []).length)
+      ? `<details style="margin-top:6px;"><summary>展开查看 E 类排除明细（共 ${{si.E}} 份：业务排除 ${{si.e_biz_total || 0}} 份，技术/临时文件 ${{si.e_noise_total || 0}} 份）</summary>`
+        + ((si.e_biz || []).length ? `<div style="margin-top:6px;color:var(--text);"><strong>业务/内容排除（${{si.e_biz_total}} 份，建议扫一眼确认无误杀）：</strong></div>${{renderEItems(si.e_biz, si.e_biz_total || 0)}}` : '')
+        + ((si.e_noise || []).length ? `<div style="margin-top:6px;"><strong>系统/临时/重复/空文件等技术排除（${{si.e_noise_total}} 份）：</strong></div>${{renderEItems(si.e_noise, si.e_noise_total || 0)}}` : '')
+        + `</details>`
+      : '';
     const screenHtml = si
       ? `<div class="d-note" style="margin-top:8px;">初筛：A 纳入 ${{si.A}} / D 待定 ${{si.D}} / E 排除 ${{si.E}}`
         + ((si.top_e || []).length ? `（主要排除原因：${{si.top_e.map(x => esc(x[0]) + ' ' + x[1]).join('、')}}）` : '')
         + mediaPart
         + cusPart
-        + (si.note_uri ? ` · <a href="${{esc(si.note_uri)}}" target="_blank">初筛说明.md</a>` : '') + '</div>'
+        + (si.note_uri ? ` · <a href="${{esc(si.note_uri)}}" target="_blank">初筛说明.md</a>` : '')
+        + (si.csv_uri ? ` · <a href="${{esc(si.csv_uri)}}" target="_blank">初筛清单.csv</a>` : '')
+        + eDetailsHtml
+        + '</div>'
       : '';
     return `
       <div class="proj">
