@@ -377,6 +377,7 @@ function initState() {{
     state[p.project_id] = {{
       mode: p.mode || '极速版',
       fallback_mineru: !!p.fallback_mineru,
+      layout_engine: p.default_layout_engine || (p.reducto_ok ? 'reducto' : (p.extend_ok ? 'extend' : 'auto')),
       website_action: hasVerifiedCandidate ? 'use_candidate' : 'skip',
       website_custom: '',
       website_max_pages: Number(p.website_max_pages || 0),
@@ -517,9 +518,19 @@ function renderProjects() {{
 
     const aiBadge = eff.ai > 0 && !st.fallback_mineru
       ? `<span class="badge">AI 自处理 ${{eff.ai}} 页</span>` : '';
-    const aiNote = !p.reducto_ok && eff.ai > 0 && !st.fallback_mineru
-      ? '<div style="margin-top:6px;font-size:12px;color:#0369a1;">ℹ 本机未配 Reducto API，画册/PPT 默认由 AI 自己处理（0 付费页，不调用 MinerU/Reducto；看图页会发给当前使用的 AI 服务，只有使用本地模型时才完全留在本机）；如需改用免费 MinerU 可勾选上方选项。</div>'
+    const hasCloudLayout = !!(p.reducto_ok || p.extend_ok);
+    const aiNote = !hasCloudLayout && eff.ai > 0 && !st.fallback_mineru
+      ? '<div style="margin-top:6px;font-size:12px;color:#0369a1;">ℹ 本机未配 Extend / Reducto API，画册/PPT 默认由 AI 自己处理（0 付费页，不调用 MinerU/Reducto/Extend；看图页会发给当前使用的 AI 服务）；如需改用免费 MinerU 可勾选上方选项。</div>'
       : '';
+    const layoutEngineSelect = (p.reducto_ok && p.extend_ok && !st.fallback_mineru)
+      ? `<label>画册/PPT 引擎：
+          <select onchange="setLayoutEngine('${{p.project_id}}', this.value)">
+            <option value="reducto" ${{st.layout_engine === 'reducto' ? 'selected' : ''}}>Reducto（默认）</option>
+            <option value="extend" ${{st.layout_engine === 'extend' ? 'selected' : ''}}>Extend</option>
+          </select>
+        </label>`
+      : (hasCloudLayout && !st.fallback_mineru
+          ? `<span class="badge">画册引擎：${{p.reducto_ok ? 'Reducto' : 'Extend'}}</span>` : '');
     const wi = p.website_info || {{}};
     const candUrl = wi.candidate_url || '';
     const siteTag = wi.source === 'task_csv'
@@ -616,6 +627,7 @@ function renderProjects() {{
               <option value="跳过" ${{st.mode === '跳过' ? 'selected' : ''}}>本次先跳过</option>
             </select>
           </label>
+          ${{layoutEngineSelect}}
           <label><input type="checkbox" ${{st.fallback_mineru ? 'checked' : ''}} onchange="setFallback('${{p.project_id}}', this.checked)" /> 画册/PPT 改用免费 MinerU（省去付费页数）</label>
         </div>
         ${{aiNote}}
@@ -629,6 +641,7 @@ function renderProjects() {{
 
 function setMode(pid, val) {{ state[pid].mode = val; renderKpis(); }}
 function setFallback(pid, val) {{ state[pid].fallback_mineru = !!val; renderProjects(); }}
+function setLayoutEngine(pid, val) {{ state[pid].layout_engine = val; renderProjects(); }}
 function setSiteAction(pid, val) {{ state[pid].website_action = val; renderProjects(); }}
 function setSiteCustom(pid, val) {{ state[pid].website_custom = val; }}
 function setSiteMaxPages(pid, val) {{ state[pid].website_max_pages = Number(val) || 0; }}
@@ -681,6 +694,7 @@ function exportApproval() {{
       plan_digest: p.plan_digest,
       mode: st.mode,
       fallback_mineru: st.fallback_mineru,
+      layout_engine: st.fallback_mineru ? 'mineru' : (st.layout_engine || 'auto'),
       website_action: st.website_action || 'skip',
       website_url: siteUrl,
       website_max_pages: st.website_action === 'skip' ? 0 : (Number(st.website_max_pages) || 0),

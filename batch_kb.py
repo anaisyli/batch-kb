@@ -1453,7 +1453,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     disk = check_disk_space(work)
     check(not disk["low_space"], f"本机可用空间 {disk['free_gb']} GB（充足）", f"本机可用空间仅 {disk['free_gb']} GB（建议预留 20 GB 以上）")
     check(bool(os.environ.get("MINERU_API_TOKEN")), "MINERU_API_TOKEN 已配置", "未配置 MINERU_API_TOKEN")
-    print("  [提示] REDUCTO_API_KEY " + ("已配置" if os.environ.get("REDUCTO_API_KEY") else "未配置（画册/PPT 默认由 AI 自己处理，也可在确认页勾选改用免费 MinerU）"))
+    has_extend = bool(os.environ.get("EXTEND_API_KEY"))
+    has_reducto = bool(os.environ.get("REDUCTO_API_KEY"))
+    check(has_extend or has_reducto,
+          "高版面识别 Key 已配置（" + " + ".join(x for x, ok_ in (("Extend", has_extend), ("Reducto", has_reducto)) if ok_) + "）",
+          "未配置 EXTEND_API_KEY（必配；双击 compile-enterprise-knowledge 根目录「安装向导」绑定，用公司/学校域名邮箱免费注册）")
+    if has_extend and not has_reducto:
+        print("  [提示] REDUCTO_API_KEY 未配置（已由 Extend 自动接管画册/PPT 解析；可选）")
     tasks = load_tasks(work)
     missing = [pid for pid, r in tasks.items() if r["跳过"] != "是" and not (r["负责人"] and r["公司名"])]
     check(not missing, f"任务清单 {len(tasks)} 个项目必填项齐全", f"缺公司名或负责人：{'、'.join(missing[:20])}")
@@ -1537,7 +1543,10 @@ def _collect_stage1_summary(
         est = est_by_pid.get(pid, {})
         est_time = (f"{est['selected_minutes'][0]}–{est['selected_minutes'][1]} 分钟"
                     if est.get("selected_minutes") else "-")
-        reducto_ok = bool(plan_data.get("credentials", {}).get("reducto_ok"))
+        creds = plan_data.get("credentials", {})
+        reducto_ok = bool(creds.get("reducto_ok"))
+        extend_ok = bool(creds.get("extend_ok"))
+        default_layout_engine = str(creds.get("default_layout_engine") or ("reducto" if reducto_ok else ("extend" if extend_ok else "ai")))
         ai_files = s.get("ai_files", 0)
         ai_pages = s.get("ai_pages", 0)
         w_info = _load_website_candidate(cfg, tasks, pid)
@@ -1561,6 +1570,8 @@ def _collect_stage1_summary(
             "mode": tasks[pid]["模式"],
             "fallback_mineru": False,
             "reducto_ok": reducto_ok,
+            "extend_ok": extend_ok,
+            "default_layout_engine": default_layout_engine,
             "mineru_pages": s.get("mineru_pages", 0),
             "reducto_pages": s.get("reducto_pages", 0),
             "ai_files": ai_files,
@@ -1955,6 +1966,7 @@ def _resolve_build_approvals(work: Path, cfg: dict[str, Any], tasks: dict[str, d
                 "evidence": data["evidence"],
                 "mode": spec.get("mode") or tasks.get(pid, {}).get("模式") or "极速版",
                 "fallback_mineru": bool(spec.get("fallback_mineru")),
+                "layout_engine": str(spec.get("layout_engine") or "auto"),
                 "plan_digest": spec.get("plan_digest") or "",
                 # A confirmation page export always carries the plan's fingerprint; without it nothing proves
                 # the person approved the plan now on disk.
@@ -2073,6 +2085,8 @@ def _approved_reducto_pages(cfg: dict[str, Any], p: dict[str, Path], spec: dict[
     cmd += mode_flag_for(spec["mode"]).split()
     if spec["fallback_mineru"]:
         cmd.append("--fallback-mineru")
+    if spec.get("layout_engine") in {"reducto", "extend"}:
+        cmd += ["--layout-engine", spec["layout_engine"]]
     data, _ = run_json(cmd)
     pages = (data or {}).get("effective_pages", {}).get("reducto_pages")
     return int(pages) if isinstance(pages, (int, float)) else None
@@ -2149,6 +2163,8 @@ def _host_prepare_build(
         cmd += mode_flag_for(spec["mode"]).split()
         if spec.get("fallback_mineru"):
             cmd.append("--fallback-mineru")
+        if spec.get("layout_engine") in {"reducto", "extend"}:
+            cmd += ["--layout-engine", spec["layout_engine"]]
         data, err = run_json(cmd, timeout=timeout)
         if not data or data.get("error"):
             return local_pkg, {"status": "need_human", "summary": "阶段 1 授权落盘失败", "human_action": err or str(data)}
