@@ -2514,23 +2514,23 @@ def _check_release_hygiene(vault: Path, v_cfg: dict[str, Any]) -> list[str]:
 def _update_vault_project_path(cfg: dict[str, Any], target_vault: Path, canonical_vault: str) -> None:
     """Update 01_工作台/10_项目基础信息.md Obsidian项目路径 to the released shared path and refresh receipt hash."""
     info_path = target_vault / "01_工作台" / "10_项目基础信息.md"
-    if not info_path.is_file():
-        return
-    text = info_path.read_text(encoding="utf-8")
-    updated = re.sub(
-        r"(?m)^- Obsidian项目路径[:：].*$",
-        lambda _: f"- Obsidian项目路径：{canonical_vault}",
-        text,
-    )
-    if updated == text:
-        return
-    info_path.write_text(updated, encoding="utf-8", newline="\n")
+    if info_path.is_file():
+        text = info_path.read_text(encoding="utf-8")
+        updated = re.sub(
+            r"(?m)^- Obsidian项目路径[:：].*$",
+            lambda _: f"- Obsidian项目路径：{canonical_vault}",
+            text,
+        )
+        if updated != text:
+            info_path.write_text(updated, encoding="utf-8", newline="\n")
     scripts_dir = Path(cfg["skills_dir"]) / "compile-enterprise-knowledge" / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
     try:
-        from kb_relink import keep_receipt  # type: ignore
-        keep_receipt(target_vault, [], False)
+        from kb_relink import attach_csv_open_links, keep_receipt  # type: ignore
+        vault_for_links = Path(canonical_vault) if Path(canonical_vault).is_dir() else target_vault
+        changed = attach_csv_open_links(vault_for_links, False)
+        keep_receipt(target_vault, changed, False)
     except Exception:
         pass
 
