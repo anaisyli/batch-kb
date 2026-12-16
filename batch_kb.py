@@ -1011,7 +1011,7 @@ def screen_plan_prompt(cfg: dict[str, Any], row: dict[str, str], p: dict[str, An
         "请逐一复核「必须读内容逐一复核」全部项，同时扫一遍其余文档的开头正文快照——无论文件名如何，只要内容像空壳占位就判 E（必填 reason_note）；"
         "带明确建站栏目/产品详情页归属的客户文案（如 Footer 文案、发展历程/工艺流程、Product_Detail_Page）直接归 A，不要当未署名草稿塞进 D；"
         "同批次系统下载 PDF 若统一署名同一个英文公司主体且为同系列产品资料（排除竞品后），视为客户英文主体直接判 A，仅无字扫描件或归属不明的单份判 D；"
-        "整份疑似竞对文章/中英文行业科普、无归属依据的未署名草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
+        "我方共用行业知识库判 A，仅作行业背景，不进入客户问题。整份疑似竞对文章/中英文行业科普、无归属依据的未署名草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
         "拿不准的再调 `sniff` 读前几页/前几千字。图片/视频默认留在原位作纯配图（`needs_ocr=否`），仅证书/资质/参数表/带字详情图等需识字入库的标 `needs_ocr: true`。\n"
         f"1. 运行 python \"{script}\" brief --record \"{rec}\" 看精简视图（含全部文档开头预览、待复核清单与可能含文字的图片）；\n"
         f"2. 对「必须读内容逐一复核」清单中的每个文件以及扫完开头预览仍拿不准的文档，运行 python \"{script}\" sniff --record \"{rec}\" --id <编号> 读前几页/前几千字，够判断归属和是否可用即可；\n"
@@ -1233,6 +1233,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             "staged_vault_root": str(work / "staged_vaults"),
             "storage_profile": str(profile_path),
             "skills_dir": str(skills_dir),
+            "review_versions": review_versions(skills_dir),
             "agent_type": "codex",
             "agent_cmd": DEFAULT_AGENT,
             "workers": 1,
@@ -1424,6 +1425,23 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def review_versions(root: Path) -> dict[str, str]:
+    result = {}
+    for skill, files in {
+        "compile-enterprise-knowledge": ("SKILL.md", "scripts/governance.py", "scripts/governance_state.py",
+                                        "scripts/page_check.py", "scripts/screen_sources.py", "scripts/kb_next.py"),
+        "customer-confirmation-webpage": ("SKILL.md", "scripts/build_review_page.py", "assets/review-template.html"),
+    }.items():
+        digest = hashlib.sha256()
+        for file in files:
+            source = root / skill / file
+            digest.update(file.encode())
+            digest.update(source.read_bytes().replace(b"\r\n", b"\n") if source.is_file() else b"missing")
+        if (root / skill).is_dir():
+            result[skill] = digest.hexdigest()
+    return result
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     work = Path(args.work_root).resolve()
     cfg = load_config(work)
@@ -1434,6 +1452,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ok &= cond
         print(("  [好] " + good) if cond else ("  [缺] " + bad))
 
+    versions = review_versions(Path(cfg["skills_dir"]))
+    print("确认页规则版本：" + json.dumps(versions, ensure_ascii=False))
+    if versions != cfg.get("review_versions"):
+        print("[提示] 运行规则与初始化记录不同或旧批次没有版本记录。重新出页前请核对版本。")
+    current = review_versions(Path(__file__).resolve().parent.parent)
+    if any(current.get(k, v) != v for k, v in versions.items()):
+        print("[提示] 批次快照与本机主仓库规则不同，已有页面不会自动更新。")
     print("环境检查：")
     check(sys.version_info >= (3, 10), f"Python {sys.version.split()[0]}", "需要 Python 3.10+")
     agent = (cfg.get("agent_cmd") or DEFAULT_AGENT)[0]
@@ -1685,7 +1710,7 @@ def review_shared_record(cfg, pid, row, p):
             "无论文件名如何，空壳占位文档判 E（必填 reason_note）；"
             "带明确建站栏目/产品详情页归属的客户文案（如 Footer 文案、发展历程/工艺流程、Product_Detail_Page）直接归 A；"
             "同批次系统下载 PDF 若统一署名同一个英文公司主体且为同系列产品资料（排除竞品后），视为客户英文主体直接判 A，仅无字扫描件或归属不明的单份判 D；"
-            "疑似竞对文章/中英文行业科普、无归属依据的未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
+            "我方共用行业知识库判 A，仅作行业背景，不进入客户问题。疑似竞对文章/中英文行业科普、无归属依据的未署名宣传草稿或来源不确定的系统下载 PDF 判 D 并写 ask_client（或 cus_note）转客户确认；"
             "普通产品图/厂房图保持 needs_ocr=否（纯配图），证书/资质/参数表截图等含文字图片标 needs_ocr: true。"
             f"把全部待复核项与改判写到 {decisions}，每行 JSON 含 item_id, decision (A/D/E), reason_code, reason_note（可选 needs_ocr, ask_client/cus_note）。"
             "若无待复核项且无需改判，生成空文件。不要打开共享盘。" + UNATTENDED)
