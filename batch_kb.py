@@ -1074,6 +1074,9 @@ def build_prompt(
     )
     return head + express_guard + (
         "【配置红线】严禁在 `kb-config.json` 中自行添加 `package_read_only: true`（会跳过原件快捷方式导致本地文档缺失「打开原件」链接）。\n"
+        "【阶段 5 轻量整理】进入 stage5_curate_publish 后统一按 compile-enterprise-knowledge SKILL.md 第 8 步执行："
+        "先 `publish_vault.py --sources-only` 落来源层 → 有官网页时 `website_profile.py extract/record` 识别项目行业 → "
+        "`kb_dictionary.py draft/apply` 编《客户词典》→ 写精简正式页与逐页原件地图 → 运行 `light_mode.py finalize --vault <本地库> --strict` 拿到 ok: true。\n"
         "若阶段 2 状态提示 `ai_missing`（例如无 Reducto Key 时画册/PPT 由 AI 自己处理），请直接查看已导出到本机运行目录的图片并运行 `ai_read.py collect`，再重跑 `run_pipeline.py --images all`。\n"
         "目标是本地发布完成（kb_next.py status 显示 done）。如上下文接近上限，请在阶段边界停下并回 continue，脚本会自动续跑下一轮。\n"
         + UNATTENDED
