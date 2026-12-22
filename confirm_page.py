@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import html
 import json
+import random
 import re
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,7 +27,115 @@ E_REASON_CN = {
     "embedded_package_archive": "打包的旧初筛包（已并入）", "placeholder": "空壳/占位文档",
     "source_missing": "原件已不在", "competitor": "竞品资料", "seo_ops": "SEO 运营资料", "internal_ops": "内部运营资料",
     "order_finance": "订单/财务单据", "quotation": "报价单",
+    "shipping_logistics": "物流/订舱/报关单据", "rfq_quote": "询价/核价/费用单",
+    "batch_qc_or_ops": "单批次质检/MTC/问卷", "order_finance_strict": "订单/发票/财务单据",
+    "duplicate_variant": "同名重复副本",
 }
+
+_W = r"(?<![A-Za-z0-9])"
+_WE = r"(?![A-Za-z0-9])"
+_DOC_B1_CATS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("shipping_logistics", "物流/订舱/报关/装箱单据", re.compile(
+        rf"shipping|shipment|booking|bookin{_WE}|{_W}vgm{_WE}|{_W}ens(?:\s*信息|信息)|{_W}b/?l{_WE}|bill[ _-]?of[ _-]?lading|"
+        rf"packing[ _-]?list|{_W}ci\s*\+\s*pl{_WE}|{_W}pl\s*\+\s*co{_WE}|certificate[ _-]?of[ _-]?origin|fumigation|"
+        rf"container|{_W}[124]\s*x\s*(?:20|40)\s*'?\s*[a-z]{{0,3}}{_WE}|{_W}(?:20|40)'?\s*(?:gp|hq|hc|ft){_WE}|"
+        rf"{_W}awb{_WE}|waybill|customs|freight|cargo|manifest|tracking|delivery[ _-]?note|dispatch|palett|"
+        r"箱信息|装箱|箱单|提单|订舱|报关|出货|发货|拖车|货代|清关|海运|空运|熏蒸|放单|电放|保函|进仓|托书|自拉自报|唛头|托盘",
+        re.I,
+    )),
+    ("rfq_quote", "询价/报价/费用单据", re.compile(
+        rf"{_W}rfq{_WE}|inquiry|enquiry|quot(?:e|ation)|{_W}price(?:[ _-]?list|s)?{_WE}|pricing|tooling[ _-]?cost|"
+        r"报价|询价|核价|价格表|价目表|费用单|总费用|无费用证明|费用",
+        re.I,
+    )),
+    ("batch_qc_or_ops", "单批次质检/MTC/供应商问卷", re.compile(
+        rf"{_W}mtc{_WE}|inspection[ _-]?report|检验报告|质检报告|supplier[ _-]?qa[ _-]?question|供应商调查|问卷",
+        re.I,
+    )),
+    ("order_finance", "订单/发票/合同/财务单据", re.compile(
+        rf"(?-i:{_W}(?:PI|PO){_WE})|purchase[ _-]?order|sales[ _-]?order|{_W}order{_WE}|"
+        rf"proforma|invoice|contract|payment|remittance|receipt|bank[ _-]?detail|swift|{_W}soa{_WE}|"
+        r"账单|发票|形式发票|订单|合同|付款|水单|回单|对账|退税|结汇|结算|保费|реквизиты",
+        re.I,
+    )),
+]
+_DOC_B2_CATS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("drawing", "工程图纸/尺寸图", re.compile(
+        rf"drawing|{_W}(?:drw|dwg|cad|2d|3d){_WE}|blueprint|dimension|图纸|工程图|零件图|尺寸图|效果图", re.I
+    )),
+    ("spec_catalog_guide", "规格书/样册/手册/指南", re.compile(
+        rf"spec(?:ification)?|datasheet|data[ _-]?sheet|catalog(?:ue)?|brochure|manual|handbook|"
+        rf"{_W}guide(?:line)?{_WE}|technical|规格书|技术规范|样册|画册|产品目录|手册|指南|产品介绍|参数表",
+        re.I,
+    )),
+    ("standard_cert", "行业标准/明确资质证书", re.compile(
+        rf"{_W}din\s*\d{{2,5}}{_WE}|{_W}iso\s*\d{{2,5}}{_WE}|{_W}asme{_WE}|{_W}ansi{_WE}|{_W}astm{_WE}|{_W}bs\s*\d{{2,5}}{_WE}|"
+        rf"{_W}gb/?t?\s*\d{{2,5}}{_WE}|{_W}jis{_WE}|{_W}en\s*\d{{3,5}}{_WE}|{_W}cbam{_WE}|{_W}rohs{_WE}|{_W}reach{_WE}|{_W}efda{_WE}|"
+        r"iso\s*9001|iso\s*14001|iatf\s*16949|ce\s*认证|资质证书|检测证书|行业标准",
+        re.I,
+    )),
+]
+_UNCLEAR_STEM_RE = re.compile(r"^(?:fax|skan|scan|img|doc|skm)?[\d_\-\s]+$", re.I)
+_BUCKET_META = {
+    "B4": ("需人/客户确认", 0),
+    "B3": ("文件名看不出·AI读首页分流", 1),
+    "B2": ("规则建议捞回", 2),
+    "B1": ("规则建议不用", 3),
+}
+_DEC_LABEL = {"keep": "建议捞回入库", "drop": "建议丢弃不用", "ask_client": "建议问客户"}
+
+
+def _norm_dup_title(name: str) -> str:
+    p = Path(name)
+    s = p.stem.replace("\xa0", " ").replace("&nbsp;", " ")
+    s = re.sub(r"^copy\s+of\s+", "", s, flags=re.I)
+    s = re.sub(r"(?:\s*\(\d{1,2}\)|_[1-9]|\s*-\s*copy(?:\s*\d+)?|\s*副本\d*)$", "", s.strip(), flags=re.I)
+    return f"{re.sub(r'\s+', ' ', s).strip().casefold()}{p.suffix.casefold()}"
+
+
+def _is_dup_variant_title(name: str) -> bool:
+    stem = Path(name).stem.strip()
+    return bool(
+        "\xa0" in name
+        or "&nbsp;" in name.casefold()
+        or re.match(r"^copy\s+of\s+", stem, re.I)
+        or re.search(r"(?:\(\d{1,2}\)|_[1-9]|-\s*copy(?:\s*\d+)?|副本\d*)$", stem, re.I)
+    )
+
+
+def _classify_doc_bucket(
+    item: dict[str, Any],
+    dec: str,
+    reason: str,
+    *,
+    is_dup: bool = False,
+) -> tuple[str, str, str, str, str]:
+    """Return (bucket, cat_key, cat_label, effective_decision, effective_reason) for a document item."""
+    name = item.get("name") or item.get("item_id", "")
+    explicit_bucket = str(item.get("screen_bucket") or "").upper()
+    reason_code = str(item.get("screen_reason") or item.get("reason_code") or "")
+    if dec == "ask_client" or explicit_bucket == "B4":
+        return "B4", "ask_client", "需人工/客户确认", "ask_client", reason
+    if is_dup or reason_code in {"duplicate_variant", "duplicate_in_source"}:
+        return "B1", "duplicate_variant", "同名重复副本", "drop", "同名或内容重复副本，建议直接不用"
+    for cat_key, cat_label, pat in _DOC_B1_CATS:
+        if reason_code == cat_key or pat.search(name):
+            return "B1", cat_key, cat_label, "drop", f"命中排除类目（{cat_label}），建议不用"
+    for cat_key, cat_label, pat in _DOC_B2_CATS:
+        if reason_code == cat_key or pat.search(name):
+            if dec == "drop" and not ("邮箱附件" in reason or "旧初筛包" in reason):
+                return "B1", "obsolete_or_drop", "旧版/疑似无用文档", "drop", reason
+            return "B2", cat_key, cat_label, "keep", f"命中保留类目（{cat_label}），建议捞回进素材"
+    if explicit_bucket == "B3" or reason_code == "unclear_filename" or (
+        len(Path(name).stem.strip()) >= 4 and _UNCLEAR_STEM_RE.match(Path(name).stem.strip())
+    ):
+        ai_tag = "AI 读首页后判定" if ("AI" in reason or "首页" in reason) else "文件名看不出用途（待 AI 读首页）"
+        return "B3", f"unclear_{dec}", ai_tag, dec, reason or "文件名看不出用途，需读首页后分流"
+    if explicit_bucket == "B1" or dec == "drop":
+        if "邮箱附件" in reason or "旧初筛包" in reason:
+            return "B3", "mail_unclear_drop", "旧邮箱附件（文件名看不出用途）", "drop", reason
+        return "B1", "other_drop", "其他建议不用文档", "drop", reason
+    return "B2", "other_keep", "常规待捞回文档", dec, reason
 
 
 E_NOISE_CODES = {
@@ -151,6 +261,8 @@ def _default_for_doc(item: dict[str, Any], suggested: dict[str, dict[str, str]] 
     hint_text = f"{item.get('name', '')} {item.get('screening', '')} {item.get('hint', '')}"
     if item.get("recommended_method") == "asset":
         return "keep", "图纸/素材 PDF，捞回直接存入 90_素材"
+    if re.search(r"旧初筛包\s*D-待定邮箱附件|批量模式不自动捞回", hint_text):
+        return "drop", item.get("screening") or "旧初筛包邮箱附件，建议按桶分流"
     if re.search(r"客户|标志|logo|第三方|授权|归属不清|转载|科普|未署名|来源不确定|external_article|unsigned_draft|unverified_source", hint_text, re.I):
         return "ask_client", item.get("screening") or "需客户确认归属或公开使用范围"
     if re.search(r"旧版|过期|临时|草稿|无关|丢弃|drop", hint_text, re.I):
@@ -212,6 +324,9 @@ def group_d_items(
         groups.append({
             "group_id": "grp-system",
             "group_kind": "system",
+            "bucket": "B1",
+            "bucket_label": _BUCKET_META["B1"][0],
+            "risk_rank": 4,
             "title": f"系统/Office 临时文件（共 {len(sys_items)} 个）",
             "folder": "多目录",
             "pages": 0,
@@ -225,6 +340,9 @@ def group_d_items(
         groups.append({
             "group_id": "grp-archives",
             "group_kind": "archive",
+            "bucket": "B1",
+            "bucket_label": _BUCKET_META["B1"][0],
+            "risk_rank": 4,
             "title": f"未解压压缩包（共 {len(archive_items)} 个）",
             "folder": "多目录",
             "pages": 0,
@@ -242,9 +360,13 @@ def group_d_items(
             items = split(items, def_dec)
             if not items:
                 continue
+            b_code = "B4" if def_dec == "ask_client" else "B2"
             groups.append({
                 "group_id": f"grp-media-{len(groups) + 1}",
                 "group_kind": "media_folder",
+                "bucket": b_code,
+                "bucket_label": _BUCKET_META[b_code][0],
+                "risk_rank": _BUCKET_META[b_code][1],
                 "title": f"文件夹「{folder}」内图片/视频/图纸（共 {len(items)} 份）",
                 "folder": folder,
                 "pages": 0,
@@ -256,11 +378,48 @@ def group_d_items(
         else:
             doc_items.extend(items)
 
-    for item in doc_items:
-        dec, reason = _default_for_doc(item, existing_decisions)
+    # Detect normalized duplicate variants among doc_items (when >=2 docs share normalized title)
+    norm_map: dict[str, list[int]] = defaultdict(list)
+    for idx, item in enumerate(doc_items):
+        norm_map[_norm_dup_title(item.get("name") or item.get("item_id", ""))].append(idx)
+    dup_idxs: set[int] = set()
+    for idxs in norm_map.values():
+        if len(idxs) > 1:
+            ordered = sorted(
+                idxs,
+                key=lambda i: (
+                    _is_dup_variant_title(doc_items[i].get("name") or ""),
+                    len(doc_items[i].get("name") or ""),
+                    doc_items[i].get("item_id") or "",
+                ),
+            )
+            dup_idxs.update(ordered[1:])
+
+    # Bucket documents by (bucket, effective_decision, cat_key); keep B4 & individually overridden items standalone.
+    bucket_pools: dict[tuple[str, str, str], list[tuple[dict[str, Any], str, str, str]]] = defaultdict(list)
+    standalone_docs: list[tuple[dict[str, Any], str, str, str]] = []
+    for idx, item in enumerate(doc_items):
+        base_dec, base_reason = _default_for_doc(item, existing_decisions)
+        explicit_judge = (existing_decisions or {}).get(item["item_id"])
+        bucket, cat_key, cat_label, eff_dec, eff_reason = _classify_doc_bucket(
+            item, base_dec, base_reason, is_dup=(idx in dup_idxs)
+        )
+        # Keep existing explicit judge decision if it differs from bucket default
+        if explicit_judge and explicit_judge.get("decision") and explicit_judge["decision"] != eff_dec:
+            standalone_docs.append((item, bucket, explicit_judge["decision"], base_reason))
+        elif bucket == "B4":
+            standalone_docs.append((item, bucket, eff_dec, eff_reason))
+        else:
+            bucket_pools[(bucket, eff_dec, cat_key)].append((item, cat_label, eff_dec, eff_reason))
+
+    for item, bucket, dec, reason in standalone_docs:
+        b_label, r_rank = _BUCKET_META.get(bucket, ("待确认", 1))
         groups.append({
             "group_id": f"doc-{item['item_id']}",
             "group_kind": "document",
+            "bucket": bucket,
+            "bucket_label": b_label,
+            "risk_rank": r_rank,
             "title": item["name"],
             "folder": item.get("folder") or ".",
             "pages": item.get("pages") or 0,
@@ -269,6 +428,59 @@ def group_d_items(
             "default_reason": reason,
             "items": [_item_ref(item)],
         })
+
+    for (bucket, eff_dec, cat_key), entries in sorted(bucket_pools.items()):
+        b_label, r_rank = _BUCKET_META.get(bucket, ("待确认", 2))
+        if len(entries) == 1:
+            item, _cat_label, dec, reason = entries[0]
+            groups.append({
+                "group_id": f"doc-{item['item_id']}",
+                "group_kind": "document",
+                "bucket": bucket,
+                "bucket_label": b_label,
+                "risk_rank": r_rank,
+                "title": item["name"],
+                "folder": item.get("folder") or ".",
+                "pages": item.get("pages") or 0,
+                "recommended_method": item.get("recommended_method") or "local",
+                "default_decision": dec,
+                "default_reason": reason,
+                "items": [_item_ref(item)],
+            })
+            continue
+
+        cat_label = entries[0][1]
+        rep_reason = entries[0][3]
+        raw_items = [e[0] for e in entries]
+        folders = {it.get("folder") or "." for it in raw_items}
+        folder_label = next(iter(folders)) if len(folders) == 1 else f"多目录（{len(folders)} 处）"
+        total_pages = sum(int(it.get("pages") or 0) for it in raw_items)
+        methods = {it.get("recommended_method") or "local" for it in raw_items}
+        rec_method = next(iter(methods)) if len(methods) == 1 else "mixed"
+        item_refs = [_item_ref(it) for it in raw_items]
+        # Deterministic spot-check sample (up to 5 items) for quick verification of grouped/AI decisions
+        spot_checks: list[dict[str, str]] = []
+        if len(item_refs) >= 3:
+            rng = random.Random(f"{bucket}:{eff_dec}:{cat_key}:{len(item_refs)}")
+            spot_checks = rng.sample(item_refs, min(5, len(item_refs)))
+        dec_cn = _DEC_LABEL.get(eff_dec, eff_dec)
+        groups.append({
+            "group_id": f"grp-{bucket.lower()}-{cat_key}-{eff_dec}",
+            "group_kind": "doc_bucket",
+            "bucket": bucket,
+            "bucket_label": b_label,
+            "risk_rank": r_rank,
+            "title": f"{cat_label}（共 {len(raw_items)} 份 → {dec_cn}）",
+            "folder": folder_label,
+            "pages": total_pages,
+            "recommended_method": rec_method,
+            "default_decision": eff_dec,
+            "default_reason": rep_reason,
+            "spot_checks": spot_checks,
+            "items": item_refs,
+        })
+
+    groups.sort(key=lambda g: (int(g.get("risk_rank", 2)), -len(g.get("items") or []), g.get("title") or ""))
     return groups
 
 
@@ -325,6 +537,20 @@ def build_batch_confirm_html(
   .proj-controls {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; font-size: 13px; }}
   .d-list {{ margin-top: 12px; }}
   .d-row {{ border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 8px; background: #fafafa; }}
+  .d-row.b4 {{ border-left: 4px solid #dc2626; background: #fef2f2; }}
+  .d-row.b3 {{ border-left: 4px solid #d97706; background: #fffbeb; }}
+  .d-row.b2 {{ border-left: 4px solid #059669; background: #f0fdf4; }}
+  .d-row.b1 {{ border-left: 4px solid #9ca3af; background: #f9fafb; }}
+  .b-tag {{ display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; margin-right: 6px; }}
+  .b-tag.b4 {{ background: #fee2e2; color: #b91c1c; }}
+  .b-tag.b3 {{ background: #fef3c7; color: #b45309; }}
+  .b-tag.b2 {{ background: #d1fae5; color: #047857; }}
+  .b-tag.b1 {{ background: #e5e7eb; color: #4b5563; }}
+  .spot-box {{ margin-top: 6px; padding: 6px 10px; border-radius: 6px; background: rgba(255,255,255,0.75); border: 1px dashed var(--border); font-size: 12px; }}
+  .spot-box ul, details ul {{ margin: 4px 0 0; padding-left: 18px; }}
+  .spot-box li, details li {{ margin: 3px 0; }}
+  .item-sel {{ padding: 1px 5px; font-size: 11px; margin-left: 6px; border: 1px solid var(--border); border-radius: 4px; background: #fff; }}
+  .ov-badge {{ display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; background: #dbeafe; color: #1d4ed8; margin-left: 6px; }}
   .d-top {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }}
   .d-title {{ font-weight: 600; font-size: 13px; }}
   .d-note {{ font-size: 12px; color: var(--muted); margin-top: 3px; }}
@@ -381,7 +607,8 @@ function initState() {{
       website_action: hasVerifiedCandidate ? 'use_candidate' : 'skip',
       website_custom: '',
       website_max_pages: Number(p.website_max_pages || 0),
-      d_choices: dMap
+      d_choices: dMap,
+      item_overrides: {{}}
     }};
   }}
 }}
@@ -478,6 +705,10 @@ function renderProjects() {{
       ? '<div style="margin-top:10px;font-size:13px;color:#047857;">√ 无待定 D 类文件</div>'
       : `<div class="d-list">` + groups.map(g => {{
           const chosen = st.d_choices[g.group_id] || 'keep';
+          const bCode = String(g.bucket || 'B2').toLowerCase();
+          const bTag = g.bucket_label ? `<span class="b-tag ${{esc(bCode)}}">${{esc(g.bucket_label)}}</span>` : '';
+          const ovCount = (g.items || []).filter(it => st.item_overrides && st.item_overrides[it.item_id] && st.item_overrides[it.item_id] !== chosen).length;
+          const ovBadge = ovCount > 0 ? `<span class="ov-badge">已单独改判 ${{ovCount}} 份</span>` : '';
           const mLabel = METHOD_CN[g.recommended_method] || '';
           const pageBadge = g.pages ? `（${{g.pages}} 页${{mLabel ? ' · ' + mLabel : ''}}）` : '';
           const singleItem = (g.items || []).length === 1 ? g.items[0] : null;
@@ -488,20 +719,30 @@ function renderProjects() {{
           const singlePathHtml = singleItem && (singleItem.file_uri || singleItem.file_path)
             ? `<div class="d-note">原件路径：${{singleItem.file_uri ? `<a href="${{esc(singleItem.file_uri)}}" target="_blank">${{singleLinkLabel}}</a>` : ''}}${{singleCopyBtn}}<code>${{esc(singleItem.file_path || '')}}</code></div>`
             : '';
-          const filesPreview = (g.items || []).slice(0, 30).map(it => {{
+          const renderItemLi = (it) => {{
             const label = esc((it.folder ? it.folder + '/' : '') + it.name);
             const act = isDownloadFile(it.name || it.file_path) ? '下载查看' : '打开原件';
             const link = it.file_uri ? `<a href="${{esc(it.file_uri)}}" target="_blank" title="${{act}}">${{label}}</a>` : label;
             const cbtn = it.file_path ? `<button type="button" class="copy-btn" data-path="${{esc(it.file_path)}}" onclick="copyPath(this)">复制路径</button>` : '';
-            const pathSpan = it.file_path ? ` <span style="color:#6b7280;font-size:11px;">(${{esc(it.file_path)}})</span>` : '';
-            return `<li>${{link}}${{cbtn}}${{pathSpan}}</li>`;
-          }}).join('');
-          const more = g.items.length > 30 ? `<li>…另有 ${{g.items.length - 30}} 份</li>` : '';
+            const curOv = (st.item_overrides && st.item_overrides[it.item_id]) || '';
+            const sel = `<select class="item-sel" onchange="setItemD('${{p.project_id}}','${{esc(it.item_id)}}',this.value)" title="仅单独修改这一份文件的决定">
+              <option value="" ${{!curOv ? 'selected' : ''}}>随整组</option>
+              <option value="keep" ${{curOv === 'keep' ? 'selected' : ''}}>单独捞回</option>
+              <option value="drop" ${{curOv === 'drop' ? 'selected' : ''}}>单独不用</option>
+              <option value="ask_client" ${{curOv === 'ask_client' ? 'selected' : ''}}>单独问客户</option>
+            </select>`;
+            return `<li>${{link}}${{cbtn}}${{sel}}</li>`;
+          }};
+          const spotHtml = (g.spot_checks && g.spot_checks.length)
+            ? `<div class="spot-box"><strong>抽查入口（随机抽 ${{g.spot_checks.length}} / ${{g.items.length}} 份，可点开抽检或单独改判）：</strong><ul>${{g.spot_checks.map(renderItemLi).join('')}}</ul></div>`
+            : '';
+          const filesPreview = (g.items || []).slice(0, 50).map(renderItemLi).join('');
+          const more = g.items.length > 50 ? `<li>…另有 ${{g.items.length - 50}} 份（整组生效）</li>` : '';
           return `
-            <div class="d-row">
+            <div class="d-row ${{esc(bCode)}}">
               <div class="d-top">
                 <div>
-                  <div class="d-title">${{esc(g.title)}} ${{pageBadge}}</div>
+                  <div class="d-title">${{bTag}}${{esc(g.title)}} ${{pageBadge}}${{ovBadge}}</div>
                   <div class="d-note">所在目录：${{esc(g.folder)}} ｜ 建议：${{esc(g.default_reason)}}</div>
                   ${{singlePathHtml}}
                 </div>
@@ -511,7 +752,8 @@ function renderProjects() {{
                   <label><input type="radio" name="d_${{p.project_id}}_${{g.group_id}}" value="ask_client" ${{chosen === 'ask_client' ? 'checked' : ''}} onchange="setD('${{p.project_id}}','${{g.group_id}}','ask_client')"> 留给客户确认</label>
                 </div>
               </div>
-              ${{g.items.length > 1 ? `<details><summary>展开查看组内 ${{g.items.length}} 个文件名（点击预览/下载，或复制路径）</summary><ul>${{filesPreview}}${{more}}</ul></details>` : ''}}
+              ${{spotHtml}}
+              ${{g.items.length > 1 ? `<details><summary>展开查看组内 ${{g.items.length}} 个文件名（可逐条预览或单独改判）</summary><ul>${{filesPreview}}${{more}}</ul></details>` : ''}}
             </div>
           `;
         }}).join('') + `</div>`;
@@ -646,6 +888,12 @@ function setSiteAction(pid, val) {{ state[pid].website_action = val; renderProje
 function setSiteCustom(pid, val) {{ state[pid].website_custom = val; }}
 function setSiteMaxPages(pid, val) {{ state[pid].website_max_pages = Number(val) || 0; }}
 function setD(pid, gid, val) {{ state[pid].d_choices[gid] = val; renderProjects(); }}
+function setItemD(pid, iid, val) {{
+  if (!state[pid].item_overrides) state[pid].item_overrides = {{}};
+  if (!val) delete state[pid].item_overrides[iid];
+  else state[pid].item_overrides[iid] = val;
+  renderProjects();
+}}
 
 function applyAllRecommended() {{
   initState();
@@ -684,9 +932,12 @@ function exportApproval() {{
     approvedIds.push(p.project_id);
     const dFlat = [];
     for (const g of (p.d_groups || [])) {{
-      const dec = st.d_choices[g.group_id] || g.default_decision || 'keep';
+      const groupDec = st.d_choices[g.group_id] || g.default_decision || 'keep';
       for (const it of (g.items || [])) {{
-        dFlat.push({{ item_id: it.item_id, decision: dec, reason: g.default_reason || '' }});
+        const ov = st.item_overrides && st.item_overrides[it.item_id];
+        const dec = ov || groupDec;
+        const reason = ov ? `单独改判（原组：${{g.title || g.group_id}}）` : (g.default_reason || '');
+        dFlat.push({{ item_id: it.item_id, decision: dec, reason }});
       }}
     }}
     projDecisions[p.project_id] = {{

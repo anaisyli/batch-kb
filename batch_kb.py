@@ -1064,12 +1064,11 @@ def build_prompt(
     else:
         head += "先运行 kb_next.py status 从磁盘接上进度，再继续推进直到发布到上面的本地知识库根目录。\n"
     express_guard = (
-        "【极速版红线】本项目为极速版，严禁调用 `governance_state.py cus-export`、`cus-sent`、`review --webpage-json`，"
-        "严禁生成任何客户确认页或内部审核页 HTML，所有 CUS 事项保持「待汇总」。\n"
-        "【极速版阶段 4】照常按 compile-enterprise-knowledge SKILL.md「处理这个项目的待办」①–⑨ 把已发现、能处理的 MAT/ANM 全部处理掉"
-        "（包括 ⑥「规则删得多的资料」heavy_removal：对照《内容清理记录》核查，删得对就 collect 关闭，误删就放行重跑），"
-        "只是不生成两份网页；真处理不了的留在台账里，照常往下建库和发布，不要停下来问人。"
-        "处理完先运行 `governance_state.py review` 生成极简清单，再运行 `kb_next.py mark-stage4`。\n"
+        "【极速版红线】本项目为极速版，严禁调用 `governance_state.py cus-export`、`cus-sent`，严禁生成客户确认页 HTML，所有 CUS 事项保持「待汇总」。\n"
+        "【极速版阶段 4】照常按 compile-enterprise-knowledge SKILL.md「处理这个项目的待办」①–⑨ 把已发现、能处理的 MAT/ANM 全部自动消化掉"
+        "（包括 ⑥「规则删得多的资料」heavy_removal：对照《内容清理记录》核查，删得对就 collect 关闭，误删就放行重跑）；"
+        "自动消化后只要还有剩余内部待办（含待审资料 MAT），就运行 `governance_state.py review --webpage-json` 并生成内部决策页 HTML 放进知识库 `内部决策/`（一条都不剩则不生成），"
+        "照常往下建库和发布，不要停下来问人。处理完先运行 `governance_state.py review`，再运行 `kb_next.py mark-stage4`。\n"
         if mode == "极速版" else ""
     )
     return head + express_guard + (
@@ -1590,6 +1589,7 @@ def _collect_stage1_summary(
             "AI自处理页": ai_pages,
             "页数待定": (s.get("mineru_unknown_pages") or 0) + (s.get("reducto_unknown_pages") or 0) + (s.get("ai_unknown_pages") or 0),
             "D类组数": len(d_groups),
+            "D类文件数": sum(len(g.get("items") or []) for g in d_groups),
             "预计用时": est_time,
             "计划指纹": plan_digest[:12],
             "确认卡": str(p["card"]),

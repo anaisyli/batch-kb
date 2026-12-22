@@ -311,6 +311,42 @@ class BatchKbTests(unittest.TestCase):
             loaded = confirm_page.load_batch_approval(ap_file)
             self.assertEqual(loaded["approved_by"], "测试员")
 
+    def test_confirm_page_buckets_docs_spot_checks_and_overrides(self) -> None:
+        d_items = [
+            {"item_id": "b4-1", "name": "外部样册.pdf", "folder": "样册", "suffix": ".pdf", "ask_client_hint": "署名别家公司"},
+            {"item_id": "b1-1", "name": "Shipping Documents For PO1.xls", "folder": "邮箱", "suffix": ".xls"},
+            {"item_id": "b1-2", "name": "Shipping Documents For PO2.xls", "folder": "邮箱", "suffix": ".xls"},
+            {"item_id": "b1-3", "name": "Shipping Documents For PO3.xls", "folder": "邮箱", "suffix": ".xls"},
+            {"item_id": "b2-1", "name": "DIN934-Standard.pdf", "folder": "邮箱", "suffix": ".pdf"},
+            {"item_id": "b2-2", "name": "ISO4759-1.pdf", "folder": "邮箱", "suffix": ".pdf"},
+            {"item_id": "b3-1", "name": "000037161.pdf", "folder": "邮箱", "suffix": ".pdf", "screen_bucket": "B3", "screening": "AI 读首页后判定不用"},
+            {"item_id": "b3-2", "name": "000037162.pdf", "folder": "邮箱", "suffix": ".pdf", "screen_bucket": "B3", "screening": "AI 读首页后判定不用"},
+            {"item_id": "b3-3", "name": "000037163.pdf", "folder": "邮箱", "suffix": ".pdf", "screen_bucket": "B3", "screening": "AI 读首页后判定不用"},
+        ]
+        groups = confirm_page.group_d_items(d_items, {"b1-3": {"decision": "keep", "reason": "人工保留"}})
+        # B4 must be sorted first
+        self.assertEqual(groups[0]["bucket"], "B4")
+        self.assertEqual(groups[0]["items"][0]["item_id"], "b4-1")
+        # Individually overridden b1-3 stays standalone
+        standalone_ids = {g["items"][0]["item_id"] for g in groups if len(g["items"]) == 1}
+        self.assertIn("b1-3", standalone_ids)
+        # B3 group (>=3) gets spot_checks
+        b3_grp = next(g for g in groups if g["bucket"] == "B3")
+        self.assertEqual(len(b3_grp["items"]), 3)
+        self.assertEqual(len(b3_grp["spot_checks"]), 3)
+        # Total items across all groups == len(d_items)
+        self.assertEqual(sum(len(g["items"]) for g in groups), len(d_items))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = confirm_page.build_batch_confirm_html(
+                [{"project_id": "P-016", "company": "测试", "mode": "极速版", "plan_digest": "d1", "d_groups": groups}],
+                Path(tmp) / "confirm.html",
+            )
+            txt = out.read_text(encoding="utf-8")
+            self.assertIn("setItemD", txt)
+            self.assertIn("抽查入口", txt)
+            self.assertIn("item_overrides", txt)
+
     def test_end_to_end_batch_workflow_prep_build_release_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
