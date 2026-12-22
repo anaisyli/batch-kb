@@ -2268,6 +2268,17 @@ def _host_prepare_build(
 def cmd_build(args: argparse.Namespace, cfg: dict[str, Any], tasks: dict[str, dict[str, str]]) -> int:
     work = Path(cfg["work_root"])
     approvals = _resolve_build_approvals(work, cfg, tasks, args)
+    ap_path = Path(args.approval).resolve() if getattr(args, "approval", "") else None
+    if not DRY_RUN and ap_path and ap_path.is_file():
+        try:
+            _sync_reports_to_shared(
+                cfg,
+                approval_file=ap_path,
+                storage_profile_path=getattr(args, "storage_profile", ""),
+                batch_id=getattr(args, "batch_id", ""),
+            )
+        except Exception as exc:
+            log(f"开跑前预归档 batch-approval.json 失败（不影响建库，收尾时会重试）：{exc}")
     pids = [pid for pid in selected_pids(tasks, args.only, getattr(args, "batch_id", "")) if pid in approvals and proj_paths(cfg, pid)["card"].is_file()]
     max_rounds = int(cfg.get("max_rounds", 8))
     proj_cap = int(cfg.get("max_reducto_pages_per_project", 200))
