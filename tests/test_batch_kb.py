@@ -2185,6 +2185,11 @@ class ClaimMachineTests(unittest.TestCase):
             confirm_dir.mkdir(parents=True)
             info_path.parent.mkdir(parents=True)
 
+            internal_dir = confirm_dir.parent / "内部决策"
+            internal_dir.mkdir()
+            (internal_dir / "待审决策页.html").write_text("<html></html>", encoding="utf-8")
+            self.assertEqual(batch_kb._check_release_hygiene(vault, {"express_mode": True}), [])
+
             (confirm_dir / "旺实-客户确认页.html").write_text("<html></html>", encoding="utf-8")
             (state_dir / "governance-state.json").write_text(json.dumps({
                 "items": {

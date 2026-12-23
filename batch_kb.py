@@ -2562,9 +2562,14 @@ def _check_release_hygiene(vault: Path, v_cfg: dict[str, Any]) -> list[str]:
     express = bool(v_cfg.get("express_mode"))
     confirm_dir = vault / "05_数据与审核" / "10_确认网页与反馈"
     if express and confirm_dir.is_dir():
-        htmls = sorted(p.relative_to(vault).as_posix() for p in confirm_dir.rglob("*.html"))
+        internal_dir = confirm_dir / "内部决策"
+        htmls = sorted(
+            p.relative_to(vault).as_posix()
+            for p in confirm_dir.rglob("*.html")
+            if not p.is_relative_to(internal_dir)
+        )
         if htmls:
-            problems.append(f"极速版不允许包含确认网页 HTML（发现 {len(htmls)} 份：{', '.join(htmls[:3])}）")
+            problems.append(f"极速版不允许包含客户确认网页 HTML（发现 {len(htmls)} 份：{', '.join(htmls[:3])}）")
     state_path = vault / "05_数据与审核" / "70_构建状态" / "governance-state.json"
     if state_path.is_file():
         try:
